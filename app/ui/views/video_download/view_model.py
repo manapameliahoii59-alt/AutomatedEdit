@@ -601,3 +601,68 @@ class VideoDownloadViewModel(ViewModel):
     def set_download_dir(self, path: str) -> None:
         cfg.video_download_dir.value = path.strip()
         qconfig.save()
+
+    def add_target_by_meta_and_start(
+        self,
+        *,
+        book_id: str,
+        name: str,
+        from_ep: int | None = None,
+        to_ep: int | None = None,
+        episode_amount: int | None = None,
+        auto_clip: bool = True,
+    ) -> dict:
+        """供手机远程操控调用：直接按已查到的 book_id 入队并启动下载与自动剪辑。"""
+        drama_name = (name or "").strip()
+        bid = str(book_id or "").strip()
+        if not drama_name or not bid:
+            raise ValueError("剧名和 book_id 不能为空")
+        if not is_auth_file_present():
+            raise RuntimeError("电脑端尚未登录常读平台，请先在电脑「视频下载」页登录")
+        if self._active_tasks > 0:
+            raise RuntimeError("电脑端当前正在执行下载任务，请稍候完成后再提交")
+
+        ep_from = max(1, min(int(from_ep or self._default_from), MAX_DOWNLOAD_EPISODE))
+        ep_to = max(ep_from, min(int(to_ep or self._default_to), MAX_DOWNLOAD_EPISODE))
+        if episode_amount and int(episode_amount) > 0:
+            ep_to = min(ep_to, int(episode_amount))
+
+        # 避免残留旧目标重复下载：保留未完成的或以本次远控目标为主
+        target = VideoDownloadTarget(
+            id=uuid.uuid4().hex,
+            name=drama_name,
+            from_ep=ep_from,
+            to_ep=ep_to,
+            status="待下载",
+            extra={
+                "book_id": bid,
+                "episode_amount": episode_amount,
+                "source": "mobile_remote",
+            },
+        )
+        # 替换已完成/失败的历史条目，只保留活跃目标避免重复触发旧剧
+        self._targets = [
+            t for t in self._targets if t.status not in ("已完成", "失败", "已取消")
+        ]
+        # 同 book_id 去重
+        self._targets = [
+            t for t in self._targets if str(t.extra.get("book_id") or "") != bid
+        ]
+        self._targets.append(target)
+        self.targetsChanged.emit(self._targets)
+
+        if auto_clip and not cfg.video_download_auto_batch_all.value:
+            qconfig.set(cfg.video_download_auto_batch_all, True)
+
+        if not self._ensure_can_download():
+            raise RuntimeError("当前账号配额或下载权限不足，无法启动下载")
+
+        self.start_download()
+        return {
+            "ok": True,
+            "target_id": target.id,
+            "book_id": bid,
+            "name": drama_name,
+            "from_ep": ep_from,
+            "to_ep": ep_to,
+        }

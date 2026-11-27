@@ -67,13 +67,19 @@ uv sync
 # 编译资源（.ts/.qrc/.ui，首次运行前必须执行）
 uv run python scripts/pack_resources.py
 
-# 启动桌面端
+# 启动桌面端（默认连接本地服务端 http://127.0.0.1:8000）
 uv run python entry.py
+
+# 启动桌面端并连接远程正式服务端（手机遥控二维码与接口均指向远程服务器）
+uv run python entry.py --remote
+
+# 如需指定自定义服务端地址（如已配置 HTTPS 域名）
+uv run python entry.py --api https://your-domain.com
 ```
 
-> 服务端地址解析：源码开发环境默认连本地 `http://127.0.0.1:8000`；
-> 打包安装后默认连正式服。也可在 `config.json` 的 `API.base_url` 或环境变量
-> `AE_API_BASE_URL` 中覆盖。
+> 服务端地址解析：源码开发环境默认连本地 `http://127.0.0.1:8000`，加 `--remote` 参数可直接连远程正式服；
+> 打包安装后默认连正式服。也可通过 `--api <URL>`、`config.json` 的 `API.base_url` 或环境变量
+> `AE_API_BASE_URL` 覆盖。
 
 ### 运行服务端
 

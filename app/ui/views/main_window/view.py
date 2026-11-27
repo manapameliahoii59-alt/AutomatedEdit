@@ -13,6 +13,10 @@ from app.data.services.usage_service import UsageService
 from app.ui.components.icon import MyIcon
 from app.ui.views.batch_edit.view import BatchEditPage
 from app.ui.views.clip_edit.view import ClipEditPage
+from app.ui.views.main_window import __name__ as _mw_pkg  # noqa: F401
+from app.ui.components.remote_pair_dialog import RemotePairDialog
+from app.remote.desktop_bridge import DesktopRemoteBridge
+from app.remote.remote_agent import RemoteAgent
 from app.ui.views.settings.view import SettingInterface
 from app.ui.views.video_download.view import VideoDownloadPage
 
@@ -24,8 +28,11 @@ class MainWindow(FluentWindow):
     def __init__(self):
         super().__init__()
         self.is_logout = False
+        self.remote_agent: RemoteAgent | None = None
+        self.remote_bridge: DesktopRemoteBridge | None = None
         self.init_window()
         self.init_navigation()
+        self._init_remote_agent()
         self.session_expired_signal.connect(self._handle_session_expired)
         access_control.register_session_expired_callback(self._on_session_expired_cb)
         threading.Thread(target=access_control.refresh, daemon=True).start()
@@ -81,6 +88,14 @@ class MainWindow(FluentWindow):
             if first_page is None:
                 first_page = self.batchEditPage
 
+        self.navigationInterface.addItem(
+            routeKey="mobileRemotePair",
+            icon=FIF.PHONE,
+            text="手机遥控",
+            onClick=self._open_remote_pair_dialog,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
         self.addSubInterface(self.settingInterface, FIF.SETTING, '设置', NavigationItemPosition.BOTTOM)
         if first_page is None:
             first_page = self.settingInterface
@@ -149,7 +164,34 @@ class MainWindow(FluentWindow):
         self.is_logout = True
         self.close()
 
+    def _init_remote_agent(self) -> None:
+        try:
+            self.remote_agent = RemoteAgent()
+            self.remote_bridge = DesktopRemoteBridge(
+                self,
+                on_event=self.remote_agent.send_message,
+                parent=self,
+            )
+            self.remote_agent.set_bridge(self.remote_bridge)
+            self.remote_agent.start()
+        except Exception:
+            self.remote_agent = None
+            self.remote_bridge = None
+
+    def _open_remote_pair_dialog(self) -> None:
+        if self.remote_agent is None:
+            self._init_remote_agent()
+        if self.remote_agent is None:
+            return
+        dlg = RemotePairDialog(self.remote_agent, self)
+        dlg.exec()
+
     def closeEvent(self, event):
+        if self.remote_agent is not None:
+            try:
+                self.remote_agent.stop()
+            except Exception:
+                pass
         access_control.unregister_session_expired_callback(self._on_session_expired_cb)
         UsageService.report_app_close()
         # 守护后台设置同步与退出上报，最多等待 1000ms 刷入网络

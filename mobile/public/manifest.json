@@ -1,0 +1,10 @@
+{
+  "name": "剪辑助手 · 手机遥控",
+  "short_name": "剪辑助手",
+  "start_url": "/m/",
+  "scope": "/m/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "orientation": "portrait"
+}

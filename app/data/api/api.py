@@ -297,12 +297,30 @@ class RemoteApi:
     def bind_invite_code(self, invite_code: str) -> dict:
         return self._request('POST', '/api/client/invite/bind', json={'invite_code': invite_code}) or {}
 
+    def create_remote_pair_code(self, machine_id: str = '', machine_name: str = '') -> dict:
+        return self._request(
+            'POST',
+            '/api/remote/pair-code',
+            json={'machine_id': machine_id, 'machine_name': machine_name},
+        ) or {}
+
+    def revoke_remote_mobiles(self) -> dict:
+        return self._request('POST', '/api/remote/revoke-mobiles') or {}
+
+    def get_remote_ice_servers(self) -> list[dict]:
+        data = self._request('GET', '/api/remote/ice-servers') or {}
+        servers = data.get('iceServers')
+        return list(servers) if isinstance(servers, list) else []
+
 
 
 def _resolve_base_url() -> str:
-    custom = (
-        os.environ.get("AE_API_BASE_URL") or cfg.api_base_url.value or ""
-    ).strip().rstrip('/')
+    env_url = (os.environ.get("AE_API_BASE_URL") or "").strip().rstrip('/')
+    if env_url:
+        return env_url
+    if (os.environ.get("AE_USE_REMOTE_API") or "").strip().lower() in ("1", "true", "yes"):
+        return DEFAULT_API_BASE_URL
+    custom = (cfg.api_base_url.value or "").strip().rstrip('/')
     if custom:
         return custom
     return DEV_API_BASE_URL if is_dev_runtime() else DEFAULT_API_BASE_URL

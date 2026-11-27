@@ -6,7 +6,8 @@
 ```bash
 uv sync                                    # install deps (Python 3.12 fixed by .python-version)
 uv run python scripts/pack_resources.py    # compile .ts/.qrc/.ui before first run
-uv run python entry.py                     # launch desktop app
+uv run python entry.py                     # launch desktop app (local server 127.0.0.1:8000)
+uv run python entry.py --remote            # launch desktop app (remote production server)
 uv run pytest                              # all tests (coverage on by default)
 ```
 

@@ -8,10 +8,11 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import inspect, or_, select, text
 from sqlalchemy.exc import OperationalError
 
+from pathlib import Path
 from app.admin_panel import setup_admin
 from app.database import Base, SessionLocal, engine
 from app.models import User
-from app.routers import admin, auth, client
+from app.routers import admin, auth, client, remote
 from app.services.client_version import get_releases_dir, STATIC_MOUNT_PATH
 from app.services.plan_jobs import fail_interrupted_jobs
 
@@ -179,6 +180,10 @@ def _ensure_daily_quota_columns() -> None:
             if "token_version" not in user_cols:
                 conn.execute(
                     text("ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 1")
+                )
+            if "mobile_token_version" not in user_cols:
+                conn.execute(
+                    text("ALTER TABLE users ADD COLUMN mobile_token_version INT NOT NULL DEFAULT 1")
                 )
 
     if "usage_events" in table_names:
@@ -509,6 +514,16 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(client.router)
 app.include_router(admin.router)
+app.include_router(remote.router)
+
+# 手机端 H5 / PWA 静态目录：server/app/static/mobile → /m/
+_mobile_static_dir = Path(__file__).resolve().parent / "static" / "mobile"
+_mobile_static_dir.mkdir(parents=True, exist_ok=True)
+app.mount(
+    "/m",
+    StaticFiles(directory=str(_mobile_static_dir), html=True),
+    name="mobile",
+)
 
 # 桌面端安装包：release/ → /release/<文件名>（与打包输出目录一致）
 _releases_dir = get_releases_dir()

@@ -3,6 +3,30 @@ import sys
 import time
 import traceback
 
+
+def _apply_cli_api_flags() -> None:
+    """解析 --remote / --prod / --api 启动参数并剥离，避免透传给 Qt。"""
+    cleaned = [sys.argv[0]]
+    i = 1
+    while i < len(sys.argv):
+        arg = sys.argv[i]
+        if arg in ("--remote", "--prod"):
+            os.environ["AE_USE_REMOTE_API"] = "1"
+            i += 1
+        elif arg == "--api" and i + 1 < len(sys.argv):
+            os.environ["AE_API_BASE_URL"] = sys.argv[i + 1].strip()
+            i += 2
+        elif arg.startswith("--api="):
+            os.environ["AE_API_BASE_URL"] = arg.split("=", 1)[1].strip()
+            i += 1
+        else:
+            cleaned.append(arg)
+            i += 1
+    sys.argv[:] = cleaned
+
+
+_apply_cli_api_flags()
+
 # --- 启动诊断 / 崩溃日志（无控制台时尤为重要；仅用标准库）---
 _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 try:

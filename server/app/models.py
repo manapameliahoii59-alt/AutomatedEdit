@@ -26,6 +26,7 @@ class User(Base):
     invited_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, default=None)
     valid_until: Mapped[date | None] = mapped_column(Date, nullable=True, default=None)
     token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    mobile_token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     secrets: Mapped["UserSecret | None"] = relationship(back_populates="user", uselist=False)

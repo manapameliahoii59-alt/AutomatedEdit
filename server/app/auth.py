@@ -36,3 +36,35 @@ def create_access_token(user_id: int, username: str, role: str, token_version: i
 
 def decode_access_token(token: str) -> dict:
     return jwt.decode(token, settings.jwt_secret, algorithms=[ALGORITHM])
+
+
+def create_mobile_remote_token(
+    user_id: int,
+    username: str,
+    role: str,
+    *,
+    machine_id: str,
+    session_id: str,
+    mobile_epoch: int = 1,
+) -> str:
+    expire = datetime.now(timezone.utc) + timedelta(
+        minutes=settings.remote_mobile_token_expire_minutes
+    )
+    payload = {
+        "sub": str(user_id),
+        "username": username,
+        "role": role,
+        "scope": "remote_mobile",
+        "mid": machine_id,
+        "sid": session_id,
+        "mep": int(mobile_epoch),
+        "exp": expire,
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm=ALGORITHM)
+
+
+def decode_mobile_remote_token(token: str) -> dict:
+    payload = jwt.decode(token, settings.jwt_secret, algorithms=[ALGORITHM])
+    if payload.get("scope") != "remote_mobile":
+        raise ValueError("invalid mobile token scope")
+    return payload

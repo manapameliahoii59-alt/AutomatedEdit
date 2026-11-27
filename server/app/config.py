@@ -59,5 +59,14 @@ class Settings(BaseSettings):
     # 对象键前缀，version.json 里只写文件名时自动补齐，例：release
     cos_object_prefix: str = ""
 
+    # 手机端远程操控 / WebRTC P2P 配置
+    remote_stun_urls: str = "stun:stun.miwifi.com:3478,stun:stun.qq.com:3478,stun:stun.l.google.com:19302"
+    remote_turn_urls: str = ""
+    remote_turn_username: str = ""
+    remote_turn_credential: str = ""
+    # 若部署了 coturn static-auth-secret，可配置此项自动签发临时凭证
+    remote_turn_secret: str = ""
+    remote_mobile_token_expire_minutes: int = 60 * 24 * 30
+
 
 settings = Settings()
