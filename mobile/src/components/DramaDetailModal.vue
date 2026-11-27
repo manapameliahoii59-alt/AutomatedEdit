@@ -14,7 +14,7 @@
             第 {{ activeEpisode }} 集 · {{ rtcStatusText }}
           </span>
           <div style="display: flex; gap: 6px">
-            <button class="btn btn-sm" @click="toggleQuality">
+            <button class="btn btn-sm" :disabled="startingPreview" @click="toggleQuality">
               {{ quality === 'hd' ? '高清' : '省流' }}
             </button>
             <button class="btn btn-sm" @click="stopPreview">关闭试看</button>
@@ -58,14 +58,14 @@
         <div class="ep-nav-row">
           <button
             class="btn btn-sm"
-            :disabled="activeEpisode <= 1"
+            :disabled="startingPreview || activeEpisode <= 1"
             @click="switchEpisode(activeEpisode - 1)"
           >
             上一集
           </button>
           <button
             class="btn btn-sm"
-            :disabled="activeEpisode >= totalEpisodes"
+            :disabled="startingPreview || activeEpisode >= totalEpisodes"
             @click="switchEpisode(activeEpisode + 1)"
           >
             下一集
@@ -123,9 +123,10 @@
             :key="ep.item_id || ep.order"
             class="ep-btn"
             :class="{ active: previewOpen && activeEpisode === ep.order }"
+            :disabled="startingPreview"
             @click="startEpisodePreview(ep.order)"
           >
-            第{{ ep.order }}集
+            {{ startingPreview && activeEpisode === ep.order ? '连接中…' : `第${ep.order}集` }}
           </button>
         </div>
       </div>
@@ -146,7 +147,8 @@
         :disabled="submittingClip || !desktopOnline"
         @click="submitClip"
       >
-        {{ submittingClip ? '正在下发…' : '发给电脑自动剪辑' }}
+        <span v-if="submittingClip" class="btn-spinner"></span>
+        {{ submittingClip ? '正在下发至电脑…' : '发给电脑自动剪辑' }}
       </button>
     </div>
   </div>
@@ -178,6 +180,7 @@ const episodesError = ref('')
 const fromEp = ref(1)
 const toEp = ref(Math.min(15, props.drama.episode_amount || 15))
 const submittingClip = ref(false)
+const startingPreview = ref(false)
 
 const previewOpen = ref(false)
 const activeEpisode = ref(1)
@@ -270,12 +273,15 @@ function ensureRtcClient(): WebRtcPreviewClient {
 }
 
 async function startEpisodePreview(epOrder: number) {
+  if (startingPreview.value) return
   if (!props.desktopOnline) {
     emit('toast', '电脑端未在线，无法启动试看')
     return
   }
+  startingPreview.value = true
   activeEpisode.value = epOrder
   previewOpen.value = true
+  rtcState.value = 'connecting'
   videoMuted.value = false
   const client = ensureRtcClient()
   try {
@@ -283,6 +289,8 @@ async function startEpisodePreview(epOrder: number) {
   } catch (err: any) {
     rtcState.value = 'failed'
     emit('toast', err?.message || '启动试看失败')
+  } finally {
+    startingPreview.value = false
   }
 }
 
@@ -542,6 +550,11 @@ onBeforeUnmount(() => {
   border-color: var(--accent);
   background: rgba(56, 189, 248, 0.2);
   color: var(--accent);
+}
+
+.ep-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .clip-footer {

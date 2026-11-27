@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QVBoxLayout
 from qfluentwidgets import (
@@ -42,11 +42,16 @@ def _render_qr_pixmap(text: str, size: int = 210) -> QPixmap:
 class RemotePairDialog(MessageBoxBase):
     """展示手机 H5 扫码配对信息与设备在线状态的 Fluent 弹窗。"""
 
+    _mobile_paired_signal = Signal(int)
+
     def __init__(self, agent: RemoteAgent, parent=None) -> None:
         super().__init__(parent)
         self._agent = agent
         self._pair_url = ""
         self._pair_code = ""
+        self._initial_mobile_count = int(getattr(agent, "mobile_count", 0) or 0)
+        self._initial_connect_seq = int(getattr(agent, "mobile_connect_seq", 0) or 0)
+        self._closing = False
 
         self.titleLabel = SubtitleLabel("手机远程操控", self)
         self.statusLabel = BodyLabel("", self)
@@ -96,6 +101,10 @@ class RemotePairDialog(MessageBoxBase):
         self.copyBtn.clicked.connect(self._copy_url)
         self.revokeBtn.clicked.connect(self._revoke_all)
 
+        self._mobile_paired_signal.connect(self._on_mobile_paired)
+        if hasattr(self._agent, "add_connection_listener"):
+            self._agent.add_connection_listener(self._on_agent_connection_changed)
+
         self._status_timer = QTimer(self)
         self._status_timer.setInterval(2000)
         self._status_timer.timeout.connect(self._refresh_status_label)
@@ -104,10 +113,49 @@ class RemotePairDialog(MessageBoxBase):
         self._refresh_status_label()
         self._fetch_pair_code()
 
+    def _has_new_mobile_connection(self, mobile_count: int) -> bool:
+        if mobile_count <= 0:
+            return False
+        seq = int(getattr(self._agent, "mobile_connect_seq", 0) or 0)
+        return seq > self._initial_connect_seq or self._initial_mobile_count == 0
+
+    def _on_agent_connection_changed(self, _connected: bool, mobile_count: int) -> None:
+        # 可能从 RemoteAgent 后台线程触发，通过 Signal 切回 Qt 主线程处理
+        if not self._closing and self._has_new_mobile_connection(int(mobile_count or 0)):
+            self._mobile_paired_signal.emit(int(mobile_count or 0))
+
+    def _on_mobile_paired(self, _mobile_count: int) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._cleanup_listeners()
+        parent_win = self.parent()
+        self.accept()
+        if parent_win is not None:
+            try:
+                InfoBar.success(
+                    "手机遥控已连接",
+                    "扫码配对成功，手机端已上线",
+                    parent=parent_win,
+                    position=InfoBarPosition.TOP,
+                    duration=3000,
+                )
+            except Exception:
+                pass
+
+    def _cleanup_listeners(self) -> None:
+        if hasattr(self, "_status_timer"):
+            self._status_timer.stop()
+        if hasattr(self._agent, "remove_connection_listener"):
+            self._agent.remove_connection_listener(self._on_agent_connection_changed)
+
     def _refresh_status_label(self) -> None:
         conn_text = "🟢 已连接云端信令" if self._agent.connected else "🟡 正在连接云端信令…"
-        mobile_text = f"当前在线手机：{self._agent.mobile_count} 台"
+        mobile_count = int(getattr(self._agent, "mobile_count", 0) or 0)
+        mobile_text = f"当前在线手机：{mobile_count} 台"
         self.statusLabel.setText(f"{conn_text}   |   {mobile_text}   |   本机：{self._agent.machine_name}")
+        if not self._closing and self._has_new_mobile_connection(mobile_count):
+            self._on_mobile_paired(mobile_count)
 
     def _fetch_pair_code(self) -> None:
         self.refreshBtn.setEnabled(False)
@@ -162,6 +210,7 @@ class RemotePairDialog(MessageBoxBase):
 
         def _on_ok(res: dict):
             self.revokeBtn.setEnabled(True)
+            self._initial_mobile_count = 0
             n = int(res.get("disconnected") or 0)
             InfoBar.success(
                 "已解绑",
@@ -184,6 +233,12 @@ class RemotePairDialog(MessageBoxBase):
 
         task_manager.submit_task(_do, on_success=_on_ok, on_error=_on_err)
 
+    def done(self, code):
+        self._closing = True
+        self._cleanup_listeners()
+        super().done(code)
+
     def closeEvent(self, event):
-        self._status_timer.stop()
+        self._closing = True
+        self._cleanup_listeners()
         super().closeEvent(event)

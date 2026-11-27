@@ -52,6 +52,7 @@
           :disabled="pairing || !loginUsername.trim() || !loginPassword.trim()"
           @click="submitPasswordLogin"
         >
+          <span v-if="pairing" class="btn-spinner"></span>
           {{ pairing ? '正在登录…' : '登录并连接电脑' }}
         </button>
       </template>
@@ -70,6 +71,7 @@
           :disabled="pairing || pairCodeInput.trim().length < 4"
           @click="submitPairCode"
         >
+          <span v-if="pairing" class="btn-spinner"></span>
           {{ pairing ? '正在配对…' : '立即绑定电脑' }}
         </button>
       </template>
@@ -103,9 +105,12 @@
             @keyup.enter="runSearch(true)"
           />
           <button class="btn btn-primary" :disabled="loadingDramas" @click="runSearch(true)">
-            搜索
+            <span v-if="loadingDramas" class="btn-spinner"></span>
+            {{ loadingDramas ? '搜索中…' : '搜索' }}
           </button>
-          <button v-if="searchKeyword" class="btn" @click="clearSearch">清空</button>
+          <button v-if="searchKeyword" class="btn" :disabled="loadingDramas" @click="clearSearch">
+            清空
+          </button>
         </div>
       </div>
 
@@ -120,8 +125,14 @@
           <div class="muted" style="margin-top: 4px">
             请在电脑端「视频下载」页重新登录常读平台，登录后点击下方刷新即可。
           </div>
-          <button class="btn btn-sm" style="margin-top: 8px" @click="checkChangduAuth">
-            重新检查常读状态
+          <button
+            class="btn btn-sm"
+            style="margin-top: 8px"
+            :disabled="checkingAuth"
+            @click="checkChangduAuth"
+          >
+            <span v-if="checkingAuth" class="btn-spinner"></span>
+            {{ checkingAuth ? '检查中…' : '重新检查常读状态' }}
           </button>
         </div>
 
@@ -171,6 +182,7 @@
             :disabled="loadingDramas"
             @click="loadMoreDramas"
           >
+            <span v-if="loadingDramas" class="btn-spinner"></span>
             {{ loadingDramas ? '加载中…' : `加载更多（已显示 ${dramas.length}/${dramaTotal}）` }}
           </button>
         </div>
@@ -190,16 +202,24 @@
                 }}
               </div>
             </div>
-            <button class="btn btn-sm" @click="refreshTasks">刷新</button>
+            <button class="btn btn-sm" :disabled="refreshingTasks" @click="refreshTasks">
+              <span v-if="refreshingTasks" class="btn-spinner"></span>
+              {{ refreshingTasks ? '刷新中…' : '刷新' }}
+            </button>
           </div>
           <div style="display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap">
-            <button class="btn btn-sm" @click="checkChangduAuth">检查常读登录</button>
+            <button class="btn btn-sm" :disabled="checkingAuth" @click="checkChangduAuth">
+              <span v-if="checkingAuth" class="btn-spinner"></span>
+              {{ checkingAuth ? '检查中…' : '检查常读登录' }}
+            </button>
             <button
               v-if="activeTaskCount > 0"
               class="btn btn-sm btn-danger"
+              :disabled="cancellingTasks"
               @click="cancelAllTasks"
             >
-              取消当前任务
+              <span v-if="cancellingTasks" class="btn-spinner"></span>
+              {{ cancellingTasks ? '取消中…' : '取消当前任务' }}
             </button>
             <button class="btn btn-sm btn-danger" @click="unbindSession">退出配对</button>
           </div>
@@ -272,6 +292,78 @@
         @toast="showToast"
         @clip-started="onClipStarted"
       />
+
+      <!-- 电脑端剪辑完成同步弹框 -->
+      <div v-if="batchFinishedSummary" class="batch-modal-mask" @click.self="batchFinishedSummary = null">
+        <div class="batch-modal-card">
+          <div class="batch-modal-header">
+            <div style="font-size: 16px; font-weight: 700">
+              {{
+                batchFinishedSummary.is_cancelled
+                  ? `⚠️ ${batchFinishedSummary.task_name}已取消`
+                  : `🎉 ${batchFinishedSummary.task_name}完成`
+              }}
+            </div>
+            <button
+              class="batch-modal-close"
+              aria-label="仅关闭手机弹框"
+              @click="batchFinishedSummary = null"
+            >
+              ×
+            </button>
+          </div>
+
+          <div class="muted" style="line-height: 1.5">
+            共处理 {{ batchFinishedSummary.total_count }} 部剧 · 成功
+            {{ batchFinishedSummary.success_count }} 部
+            <template v-if="batchFinishedSummary.fail_count > 0">
+              · 失败 {{ batchFinishedSummary.fail_count }} 部
+            </template>
+            · 总耗时 {{ formatElapsed(batchFinishedSummary.total_elapsed) }}
+          </div>
+
+          <div v-if="batchFinishedSummary.records.length > 0" class="batch-record-list">
+            <div
+              v-for="rec in batchFinishedSummary.records"
+              :key="rec.project_id || rec.project_name"
+              class="batch-record-item"
+            >
+              <div style="min-width: 0; flex: 1">
+                <div class="batch-record-title">{{ rec.project_name }}</div>
+                <div v-if="!rec.ok && rec.error_msg" class="batch-record-err">
+                  {{ rec.error_msg }}
+                </div>
+                <div v-else class="muted" style="font-size: 12px">
+                  <template v-if="rec.episode_count > 0">{{ rec.episode_count }} 集 · </template>
+                  耗时 {{ formatElapsed(rec.total_time) }}
+                </div>
+              </div>
+              <span
+                class="tag"
+                :style="
+                  rec.ok
+                    ? 'background: rgba(34,197,94,0.18); color: #86efac'
+                    : 'background: rgba(239,68,68,0.18); color: #fca5a5'
+                "
+              >
+                {{ rec.ok ? '✅ 完成' : batchFinishedSummary.is_cancelled ? '已取消' : '❌ 失败' }}
+              </span>
+            </div>
+          </div>
+
+          <div class="batch-modal-actions">
+            <button
+              class="btn btn-primary"
+              style="width: 100%"
+              :disabled="closingDesktopDialog"
+              @click="confirmBatchFinished"
+            >
+              <span v-if="closingDesktopDialog" class="btn-spinner"></span>
+              {{ closingDesktopDialog ? '正在同步关闭电脑弹框…' : '完成（同步关闭电脑弹框）' }}
+            </button>
+          </div>
+        </div>
+      </div>
     </template>
   </div>
 </template>
@@ -287,7 +379,13 @@ import {
   saveSession,
 } from './api/ws'
 import DramaDetailModal from './components/DramaDetailModal.vue'
-import type { DesktopStatusPayload, DramaItem, PairedSession, TaskRecord } from './types'
+import type {
+  BatchFinishedPayload,
+  DesktopStatusPayload,
+  DramaItem,
+  PairedSession,
+  TaskRecord,
+} from './types'
 
 const session = ref<PairedSession | null>(loadSession())
 const authMode = ref<'password' | 'code'>('password')
@@ -317,6 +415,11 @@ const detailModalRef = ref<InstanceType<typeof DramaDetailModal> | null>(null)
 
 const tasks = ref<TaskRecord[]>([])
 const logs = ref<string[]>([])
+const checkingAuth = ref(false)
+const refreshingTasks = ref(false)
+const cancellingTasks = ref(false)
+const batchFinishedSummary = ref<BatchFinishedPayload | null>(null)
+const closingDesktopDialog = ref(false)
 const toastText = ref('')
 let toastTimer: number | null = null
 
@@ -366,6 +469,12 @@ function connectWs(sess: PairedSession) {
       tasks.value = nextTasks
       if (nextLogs && nextLogs.length > 0) logs.value = nextLogs
     },
+    onBatchFinished(summary) {
+      batchFinishedSummary.value = summary
+    },
+    onBatchDialogClosed() {
+      batchFinishedSummary.value = null
+    },
     onRtcSignal(msg) {
       detailModalRef.value?.handleRtcSignal(msg)
     },
@@ -374,6 +483,7 @@ function connectWs(sess: PairedSession) {
       clearSession()
       session.value = null
       selectedDrama.value = null
+      batchFinishedSummary.value = null
     },
   })
   wsClient.connect(sess.access_token)
@@ -456,23 +566,29 @@ function loadMoreDramas() {
 }
 
 async function checkChangduAuth() {
-  if (!wsClient) return
+  if (!wsClient || checkingAuth.value) return
+  checkingAuth.value = true
   try {
     const res = await wsClient.request('cmd.check_changdu_auth', {})
     showToast(res?.logged_in ? '常读登录态有效' : res?.message || '常读未登录')
   } catch (err: any) {
     showToast(err?.message || '检查失败')
+  } finally {
+    checkingAuth.value = false
   }
 }
 
 async function refreshTasks() {
-  if (!wsClient) return
+  if (!wsClient || refreshingTasks.value) return
+  refreshingTasks.value = true
   try {
     const res = await wsClient.request('cmd.get_tasks', {})
     tasks.value = res?.tasks || []
     logs.value = res?.logs || []
   } catch (err: any) {
     showToast(err?.message || '刷新失败')
+  } finally {
+    refreshingTasks.value = false
   }
 }
 
@@ -488,13 +604,47 @@ function onClipStarted() {
 }
 
 async function cancelAllTasks() {
-  if (!wsClient) return
+  if (!wsClient || cancellingTasks.value) return
+  cancellingTasks.value = true
   try {
     await wsClient.request('cmd.cancel_task', { scope: 'all' })
     showToast('已发送取消指令')
-    refreshTasks()
+    await refreshTasks()
   } catch (err: any) {
     showToast(err?.message || '取消失败')
+  } finally {
+    cancellingTasks.value = false
+  }
+}
+
+function formatElapsed(seconds: number): string {
+  const s = Number(seconds || 0)
+  if (s <= 0) return '0.0 秒'
+  if (s < 60) return `${s.toFixed(1)} 秒`
+  const mins = Math.floor(s / 60)
+  const secs = Math.floor(s % 60)
+  if (mins < 60) return `${mins} 分 ${secs} 秒`
+  const hours = Math.floor(mins / 60)
+  return `${hours} 小时 ${mins % 60} 分 ${secs} 秒`
+}
+
+async function confirmBatchFinished() {
+  if (closingDesktopDialog.value) return
+  closingDesktopDialog.value = true
+  try {
+    if (wsClient && desktopStatus.value.online) {
+      const res = await wsClient.request<{ ok: boolean; closed?: boolean }>(
+        'cmd.close_batch_dialog',
+        {},
+        8000,
+      )
+      showToast(res?.closed ? '已同步关闭电脑端完成弹框' : '已确认完成')
+    }
+  } catch (err: any) {
+    showToast(err?.message || '已关闭手机弹框（电脑端暂未响应）')
+  } finally {
+    closingDesktopDialog.value = false
+    batchFinishedSummary.value = null
   }
 }
 
@@ -568,5 +718,86 @@ onBeforeUnmount(() => {
 
 .log-line {
   word-break: break-all;
+}
+
+.batch-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.batch-modal-card {
+  width: 100%;
+  max-width: 440px;
+  max-height: 82vh;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 16px;
+  padding: 18px 16px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.batch-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.batch-modal-close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 22px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.batch-record-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.batch-record-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border-radius: 10px;
+}
+
+.batch-record-title {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-record-err {
+  font-size: 12px;
+  color: #fca5a5;
+  margin-top: 2px;
+  word-break: break-all;
+}
+
+.batch-modal-actions {
+  margin-top: 4px;
 }
 </style>

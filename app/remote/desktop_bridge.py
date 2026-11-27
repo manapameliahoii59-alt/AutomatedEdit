@@ -8,6 +8,7 @@ from concurrent.futures import Future
 from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
+from shiboken6 import isValid
 
 from app.common.my_logger import my_logger as logger
 from app.core.render_queue import render_queue
@@ -262,6 +263,7 @@ class DesktopRemoteBridge(QObject):
     def _on_batch_finished(self, summary) -> None:
         task_type = getattr(summary, "task_type", "all")
         summary_cancelled = bool(getattr(summary, "is_cancelled", False))
+        records_payload: list[dict[str, Any]] = []
         for rec in getattr(summary, "records", []) or []:
             statuses = (
                 getattr(rec, "transcribe_status", ""),
@@ -286,7 +288,50 @@ class DesktopRemoteBridge(QObject):
                 done=ok,
                 failed=failed or cancelled,
             )
+            records_payload.append(
+                {
+                    "project_id": str(getattr(rec, "project_id", "") or ""),
+                    "project_name": str(getattr(rec, "project_name", "") or ""),
+                    "episode_count": int(getattr(rec, "episode_count", 0) or 0),
+                    "total_time": float(getattr(rec, "total_time", 0.0) or 0.0),
+                    "ok": bool(ok),
+                    "error_msg": str(getattr(rec, "error_msg", "") or ("" if ok else text)),
+                }
+            )
         self._push_tasks_snapshot(force=True)
+
+        batch_dlg = None
+        try:
+            ce_view = _loaded_view(self._window.clipEditPage)
+            if ce_view is not None:
+                batch_dlg = getattr(ce_view, "_batch_dialog", None)
+        except Exception:
+            batch_dlg = None
+
+        if batch_dlg is not None and isValid(batch_dlg):
+            if not batch_dlg.isVisible():
+                return
+            if not getattr(batch_dlg, "_remote_close_wired", False):
+                batch_dlg._remote_close_wired = True
+                batch_dlg.finished.connect(
+                    lambda _res: self._on_event({"type": "event.batch_dialog_closed", "payload": {}})
+                )
+
+        self._on_event(
+            {
+                "type": "event.batch_finished",
+                "payload": {
+                    "task_type": str(task_type or "all"),
+                    "task_name": str(getattr(summary, "task_name", "") or "批量任务"),
+                    "total_count": int(getattr(summary, "total_count", len(records_payload)) or 0),
+                    "success_count": int(getattr(summary, "success_count", 0) or 0),
+                    "fail_count": int(getattr(summary, "fail_count", 0) or 0),
+                    "is_cancelled": summary_cancelled,
+                    "total_elapsed": float(getattr(summary, "total_elapsed", 0.0) or 0.0),
+                    "records": records_payload,
+                },
+            }
+        )
 
     def get_tasks_snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -407,3 +452,25 @@ class DesktopRemoteBridge(QObject):
             return {"ok": True, "cancelled": cancelled}
 
         return self.call_on_main(_do, timeout=10.0)
+
+    def close_batch_dialog(self) -> dict[str, Any]:
+        """关闭桌面端已完成的批量剪辑结算弹窗。"""
+        def _do():
+            closed = False
+            try:
+                ce_view = _loaded_view(self._window.clipEditPage)
+                if ce_view is not None:
+                    batch_dlg = getattr(ce_view, "_batch_dialog", None)
+                    if (
+                        batch_dlg is not None
+                        and isValid(batch_dlg)
+                        and batch_dlg.isVisible()
+                        and getattr(batch_dlg, "_is_finished", False)
+                    ):
+                        batch_dlg.accept()
+                        closed = True
+            except Exception as exc:
+                logger.warning("关闭桌面端结算弹窗异常: {}", exc)
+            return {"ok": True, "closed": closed}
+
+        return self.call_on_main(_do, timeout=5.0)

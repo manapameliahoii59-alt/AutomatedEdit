@@ -48,6 +48,9 @@ class RemoteAgent:
         self._ws = None
         self._connected = False
         self._mobile_count = 0
+        self._mobile_connect_seq = 0
+        self._listener_lock = threading.Lock()
+        self._connection_listeners: list[Callable[[bool, int], None]] = []
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._machine_id = self._safe_machine_id()
@@ -67,6 +70,19 @@ class RemoteAgent:
     @property
     def mobile_count(self) -> int:
         return self._mobile_count
+
+    @property
+    def mobile_connect_seq(self) -> int:
+        return self._mobile_connect_seq
+
+    def add_connection_listener(self, cb: Callable[[bool, int], None]) -> None:
+        with self._listener_lock:
+            if cb not in self._connection_listeners:
+                self._connection_listeners.append(cb)
+
+    def remove_connection_listener(self, cb: Callable[[bool, int], None]) -> None:
+        with self._listener_lock:
+            self._connection_listeners = [fn for fn in self._connection_listeners if fn is not cb]
 
     @property
     def machine_id(self) -> str:
@@ -108,6 +124,13 @@ class RemoteAgent:
         if self._on_connection_changed is not None:
             try:
                 self._on_connection_changed(connected, mobile_count)
+            except Exception:
+                pass
+        with self._listener_lock:
+            listeners = list(self._connection_listeners)
+        for cb in listeners:
+            try:
+                cb(connected, mobile_count)
             except Exception:
                 pass
 
@@ -234,6 +257,8 @@ class RemoteAgent:
 
         if msg_type == "event.mobile_count":
             count = int(payload.get("count") or 0)
+            if count > 0:
+                self._mobile_connect_seq += 1
             self._notify_conn_state(self._connected, count)
             if count > 0:
                 self._executor.submit(self.push_desktop_status)
@@ -377,6 +402,13 @@ class RemoteAgent:
                 res = self._bridge.cancel_active_tasks(str(payload.get("scope") or "all"))
                 self._reply(req_id, mobile_sid, "resp.cancel_task", res)
                 self.push_desktop_status()
+                return
+
+            if msg_type == "cmd.close_batch_dialog":
+                if self._bridge is None:
+                    raise RuntimeError("桌面端剪辑桥接未初始化")
+                res = self._bridge.close_batch_dialog()
+                self._reply(req_id, mobile_sid, "resp.close_batch_dialog", res)
                 return
 
             if msg_type == "rtc.preview_start":

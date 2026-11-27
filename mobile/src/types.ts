@@ -68,3 +68,23 @@ export interface PlaybackState {
   height: number
   readyState: number
 }
+
+export interface BatchFinishedRecord {
+  project_id: string
+  project_name: string
+  episode_count: number
+  total_time: number
+  ok: boolean
+  error_msg: string
+}
+
+export interface BatchFinishedPayload {
+  task_type: string
+  task_name: string
+  total_count: number
+  success_count: number
+  fail_count: number
+  is_cancelled: boolean
+  total_elapsed: number
+  records: BatchFinishedRecord[]
+}

@@ -1,4 +1,4 @@
-import type { DesktopStatusPayload, PairedSession, TaskRecord } from '../types'
+import type { BatchFinishedPayload, DesktopStatusPayload, PairedSession, TaskRecord } from '../types'
 
 const STORAGE_KEY = 'ae_mobile_remote_session_v1'
 
@@ -69,6 +69,8 @@ export type RemoteWsCallbacks = {
   onWsState?: (connected: boolean) => void
   onDesktopStatus?: (status: DesktopStatusPayload) => void
   onTasksSnapshot?: (tasks: TaskRecord[], logs: string[]) => void
+  onBatchFinished?: (summary: BatchFinishedPayload) => void
+  onBatchDialogClosed?: () => void
   onRtcSignal?: (msg: any) => void
   onRevoked?: (reason: string) => void
 }
@@ -157,6 +159,16 @@ export class RemoteWsClient {
       }
       if (type === 'event.tasks_snapshot') {
         this.callbacks.onTasksSnapshot?.(msg.payload?.tasks || [], msg.payload?.logs || [])
+        return
+      }
+      if (type === 'event.batch_finished') {
+        if (msg.payload) {
+          this.callbacks.onBatchFinished?.(msg.payload as BatchFinishedPayload)
+        }
+        return
+      }
+      if (type === 'event.batch_dialog_closed') {
+        this.callbacks.onBatchDialogClosed?.()
         return
       }
       if (type.startsWith('rtc.')) {
