@@ -37,7 +37,7 @@ class TestCalculateAdaptivePollInterval:
         assert reason_0 == "默认轮询"
 
         interval_2, reason_2 = _calculate_adaptive_poll_interval({}, 2)
-        assert 25.0 <= interval_2 <= 35.0
+        assert 55.0 <= interval_2 <= 65.0
         assert reason_2 == "默认轮询"
 
     def test_deep_queue_long_interval(self):
@@ -59,7 +59,7 @@ class TestCalculateAdaptivePollInterval:
             "estimated_wait_seconds": 30,
         }
         interval, reason = _calculate_adaptive_poll_interval(overview, 0)
-        assert 25.0 <= interval <= 36.0
+        assert 55.0 <= interval <= 65.0
         assert reason == "压缩打包中"
 
     def test_small_queue_medium_interval(self):

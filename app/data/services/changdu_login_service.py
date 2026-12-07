@@ -15,6 +15,7 @@ from app.data.services.changdu_browser import (
     save_device_cookies,
 )
 from app.data.services.changdu_paths import AUTH_FILE, ensure_changdu_dirs
+from app.data.services.changdu_rate_guard import rate_guard
 
 HOME_URL = "https://www.changdupingtai.com/page/home?show=true"
 
@@ -289,21 +290,24 @@ def run_changdu_login(auth_file: Path | None = None) -> Path:
     target = auth_file or AUTH_FILE
     credentials = get_changdu_credentials()
 
+    rate_guard.set_login_active(True)
     try:
         with sync_playwright() as playwright:
             launch_kwargs = {
                 "headless": False,
                 "args": list(LAUNCH_ARGS),
             }
+            chrome_version = None
             try:
                 # 优先调用系统真实 Chrome 渠道
                 browser = playwright.chromium.launch(
                     channel="chrome",
                     **launch_kwargs,
                 )
+                chrome_version = getattr(browser, "version", None)
             except Exception:
                 browser = playwright.chromium.launch(**launch_kwargs)
-            context = browser.new_context(**browser_context_kwargs())
+            context = browser.new_context(**browser_context_kwargs(chrome_version=chrome_version))
             # 登录与下载共用同一份设备标识，避免被当成新设备
             apply_device_cookies(context)
             page = context.new_page()
@@ -327,6 +331,7 @@ def run_changdu_login(auth_file: Path | None = None) -> Path:
             # 登录过程中可能刷新了设备标识，一并保存供后续下载复用
             save_device_cookies(context.cookies())
             missing_after_save = _verify_saved_auth(target)
+            rate_guard.mark_auth_valid(target)
             browser.close()
             leftover = sorted(set(missing_account) | set(missing_after_save))
             if leftover:
@@ -343,6 +348,8 @@ def run_changdu_login(auth_file: Path | None = None) -> Path:
                 "并在登录成功前不要关闭窗口。"
             ) from exc
         raise
+    finally:
+        rate_guard.set_login_active(False)
 
     return target
 

@@ -16,6 +16,18 @@ TRIM_PAD_SECONDS = 0.1
 SAMPLE_FPS = 2
 KEYWORDS = ("未完待续", "下集更精彩", "关注后继续", "下集再见")
 
+# OCR 对竖排、花字、半透明的识别常见偏差：未完「得」续、未「范」待「线」、未完「特」续。
+# 精确匹配会全部漏掉，这里按「起首字 + 后续近似字」兜底，但不放宽到「未完」二字，
+# 否则「我还没完成任务」这类正常台词会被误判。
+_VARIANT = re.compile(
+    r"未[完范宛].{0,2}[待特得]?.{0,2}[续續线線缘緣]"
+    r"|[完待特][续續线線缘緣]"
+    r"|待[续續线線缘緣]"
+    r"|下集[更再][精经][彩采]"
+    r"|关注[后後][继繼]续"
+    r"|下集[再在]见"
+)
+
 _ocr = None
 _ocr_lock = threading.Lock()
 _ocr_failed = False
@@ -33,7 +45,14 @@ def is_first_episode(filename: str) -> bool:
 
 def matches_continued_text(text: str) -> bool:
     compact = re.sub(r"\s+", "", text or "")
-    return any(key in compact for key in KEYWORDS)
+    if not compact:
+        return False
+    if any(key in compact for key in KEYWORDS):
+        return True
+    low = compact.lower().replace(" ", "")
+    if "tobecont" in low or "tobecontinue" in low:
+        return True
+    return bool(_VARIANT.search(compact))
 
 
 def covers_tail(end: float | None, duration: float, tail: float = TAIL_SECONDS) -> bool:

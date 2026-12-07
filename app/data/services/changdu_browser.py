@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
 
+from app.common.runtime import is_dev_runtime
 from app.data.services.changdu_paths import DEVICE_COOKIES_FILE
+
+
+def default_headless() -> bool:
+    """源码开发阶段默认显示浏览器窗口（False）方便联调观察；
+    Nuitka/PyInstaller 打包给客户后自动隐藏（True）。
+
+    可通过环境变量 AE_BROWSER_HEADLESS=1/0 强制覆盖。
+    """
+    override = os.environ.get("AE_BROWSER_HEADLESS", "").strip().lower()
+    if override in {"1", "true", "yes", "on"}:
+        return True
+    if override in {"0", "false", "no", "off"}:
+        return False
+    return not is_dev_runtime()
 
 # 与当前主流 Chromium 对齐的桌面 Chrome UA 及 Client Hints（登录与下载共用）
 CHROME_USER_AGENT = (
@@ -189,25 +206,60 @@ LAUNCH_ARGS = [
 ]
 
 
-def browser_context_kwargs(*, storage_state: str | None = None) -> dict:
-    """Playwright new_context 公共参数。"""
+def _extract_chrome_major(version_str: str | None) -> str | None:
+    if not version_str:
+        return None
+    head = str(version_str).strip().split(".", 1)[0]
+    return head if head.isdigit() else None
+
+
+def browser_context_kwargs(
+    *,
+    storage_state: str | None = None,
+    chrome_version: str | None = None,
+    use_native_ua: bool = False,
+) -> dict:
+    """Playwright new_context 公共参数。
+
+    当传入系统真实 Chrome 的 chrome_version（例如 browser.version）时，动态对齐
+    User-Agent 与 sec-ch-ua 主版本号，且绝不暴露 HeadlessChrome 标识。
+    """
+    major = _extract_chrome_major(chrome_version)
+    if major:
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+        sec_ch_ua = f'"Google Chrome";v="{major}", "Chromium";v="{major}", "Not_A Brand";v="24"'
+    else:
+        ua = CHROME_USER_AGENT
+        sec_ch_ua = SEC_CH_UA
+
+    extra_headers: dict[str, str] = {
+        "Accept-Language": ACCEPT_LANGUAGE,
+    }
+    if not use_native_ua or major:
+        extra_headers.update(
+            {
+                "sec-ch-ua": sec_ch_ua,
+                "sec-ch-ua-mobile": SEC_CH_UA_MOBILE,
+                "sec-ch-ua-platform": SEC_CH_UA_PLATFORM,
+            }
+        )
+
     kwargs: dict = {
         # 视频下载走 requests 直连 CDN，不依赖浏览器下载。
         # Playwright 默认 accept_downloads=True，一旦页面触发下载，文件会被静默存进
         # %TEMP%\playwright-artifacts-*\ 且永不清理（曾累积到 32GB）。此处显式关闭。
         "accept_downloads": False,
-        "user_agent": CHROME_USER_AGENT,
         "locale": BROWSER_LOCALE,
         "timezone_id": BROWSER_TIMEZONE,
         "viewport": dict(BROWSER_VIEWPORT),
         "color_scheme": "light",
-        "extra_http_headers": {
-            "Accept-Language": ACCEPT_LANGUAGE,
-            "sec-ch-ua": SEC_CH_UA,
-            "sec-ch-ua-mobile": SEC_CH_UA_MOBILE,
-            "sec-ch-ua-platform": SEC_CH_UA_PLATFORM,
-        },
+        "extra_http_headers": extra_headers,
     }
+    if not use_native_ua or major:
+        kwargs["user_agent"] = ua
     if storage_state:
         kwargs["storage_state"] = storage_state
     return kwargs
@@ -267,17 +319,19 @@ def format_cookie_header(cookies: list[dict]) -> str:
 # 站点用于识别"同一台设备"的 Cookie。每次都用全新上下文会重新生成这些值，
 # 同一 IP 下频繁出现新设备反而更容易被风控。保存并在新上下文中复用。
 DEVICE_COOKIE_NAMES = ("s_v_web_id", "fg_uid", "n_mh", "gfkadpd")
+_DEVICE_COOKIE_LOCK = threading.Lock()
 
 
 def load_device_cookies() -> list[dict]:
     """读取本地保存的设备标识 Cookie。"""
     path = DEVICE_COOKIES_FILE
-    if not path.is_file():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+    with _DEVICE_COOKIE_LOCK:
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
     cookies: list[dict] = []
     for item in data.get("cookies", []):
         name = item.get("name")
@@ -292,7 +346,7 @@ def load_device_cookies() -> list[dict]:
 
 
 def save_device_cookies(cookies: list[dict]) -> None:
-    """把上下文里的设备标识 Cookie 落盘，供下次复用。"""
+    """把上下文里的设备标识 Cookie 合并并原子落盘，避免多端实例互相覆写。"""
     picked = [
         {k: c[k] for k in ("name", "value", "domain", "path") if k in c}
         for c in cookies
@@ -300,14 +354,30 @@ def save_device_cookies(cookies: list[dict]) -> None:
     ]
     if not picked:
         return
-    try:
-        DEVICE_COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        DEVICE_COOKIES_FILE.write_text(
-            json.dumps({"cookies": picked}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
+    with _DEVICE_COOKIE_LOCK:
+        try:
+            existing_map: dict[str, dict] = {}
+            if DEVICE_COOKIES_FILE.is_file():
+                try:
+                    prev = json.loads(DEVICE_COOKIES_FILE.read_text(encoding="utf-8"))
+                    for item in prev.get("cookies", []):
+                        name = item.get("name")
+                        if name in DEVICE_COOKIE_NAMES and item.get("value"):
+                            existing_map[name] = item
+                except Exception:
+                    pass
+            for item in picked:
+                existing_map[item["name"]] = item
+            merged = list(existing_map.values())
+            DEVICE_COOKIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = DEVICE_COOKIES_FILE.with_suffix(".tmp")
+            tmp_path.write_text(
+                json.dumps({"cookies": merged}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, DEVICE_COOKIES_FILE)
+        except Exception:
+            pass
 
 
 def apply_device_cookies(context) -> None:

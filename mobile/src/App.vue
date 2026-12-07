@@ -117,6 +117,33 @@
       <!-- Tab 1: 找剧选剧 -->
       <div v-if="activeTab === 'discover'" class="content">
         <div
+          v-if="desktopStatus.online && hasRunningTask"
+          class="card-panel running-banner"
+        >
+          <div class="running-banner-row">
+            <div style="min-width: 0; flex: 1">
+              <div style="font-weight: 700; color: #bae6fd; font-size: 13px">
+                ⚙️ 电脑端正在运行任务
+              </div>
+              <div class="muted" style="margin-top: 3px; font-size: 12px">
+                {{ runningTaskSummary }}
+              </div>
+            </div>
+            <div style="display: flex; gap: 6px; flex-shrink: 0">
+              <button class="btn btn-sm" @click="switchToTasks">查看进度</button>
+              <button
+                class="btn btn-sm btn-danger"
+                :disabled="cancellingTasks"
+                @click="cancelAllTasks"
+              >
+                <span v-if="cancellingTasks" class="btn-spinner"></span>
+                {{ cancellingTasks ? '终止中…' : '终止任务' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div
           v-if="desktopStatus.online && desktopStatus.status?.changdu_logged_in === false"
           class="card-panel"
           style="border-color: rgba(245, 158, 11, 0.4)"
@@ -213,19 +240,25 @@
               {{ checkingAuth ? '检查中…' : '检查常读登录' }}
             </button>
             <button
-              v-if="activeTaskCount > 0"
+              v-if="hasRunningTask"
               class="btn btn-sm btn-danger"
               :disabled="cancellingTasks"
               @click="cancelAllTasks"
             >
               <span v-if="cancellingTasks" class="btn-spinner"></span>
-              {{ cancellingTasks ? '取消中…' : '取消当前任务' }}
+              {{ cancellingTasks ? '终止中…' : '终止当前任务' }}
             </button>
             <button class="btn btn-sm btn-danger" @click="unbindSession">退出配对</button>
           </div>
         </div>
 
-        <div v-if="tasks.length === 0" class="empty-box">
+        <div v-if="tasks.length === 0 && hasRunningTask" class="card-panel running-banner">
+          <div style="font-weight: 700; color: #bae6fd">电脑端正在执行任务</div>
+          <div class="muted" style="margin-top: 4px">
+            {{ runningTaskSummary }}，可点击上方「终止当前任务」停止后再由手机端下发操作。
+          </div>
+        </div>
+        <div v-else-if="tasks.length === 0" class="empty-box">
           暂无剪辑任务。去「找剧选剧」挑一部合适的短剧下发给电脑吧。
         </div>
 
@@ -275,7 +308,7 @@
             @click="switchToTasks"
           >
             ⚙️ 剪辑任务
-            <span v-if="activeTaskCount > 0" class="badge">{{ activeTaskCount }}</span>
+            <span v-if="hasRunningTask" class="badge">{{ activeTaskCount || 1 }}</span>
           </button>
         </div>
       </div>
@@ -427,6 +460,26 @@ const activeTaskCount = computed(
   () => tasks.value.filter((t) => !t.done && !t.failed).length,
 )
 
+const hasRunningTask = computed(
+  () =>
+    activeTaskCount.value > 0 ||
+    !!desktopStatus.value.status?.busy_download ||
+    !!desktopStatus.value.status?.busy_clip,
+)
+
+const runningTaskSummary = computed(() => {
+  const active = tasks.value.filter((t) => !t.done && !t.failed)
+  if (active.length > 0) {
+    const first = active[0]
+    const extra = active.length > 1 ? ` 等 ${active.length} 项` : ''
+    return `${first.name}（${stageLabel(first.stage)}）${extra}`
+  }
+  const parts: string[] = []
+  if (desktopStatus.value.status?.busy_download) parts.push('下载中')
+  if (desktopStatus.value.status?.busy_clip) parts.push('剪辑中')
+  return parts.length > 0 ? parts.join(' / ') : '任务执行中'
+})
+
 let wsClient: RemoteWsClient | null = null
 
 function showToast(msg: string) {
@@ -461,8 +514,11 @@ function connectWs(sess: PairedSession) {
     onDesktopStatus(st) {
       const becameOnline = !desktopStatus.value.online && st.online
       desktopStatus.value = st
-      if (becameOnline && dramas.value.length === 0) {
-        loadDramaList(0, false)
+      if (becameOnline) {
+        refreshTasks()
+        if (dramas.value.length === 0) {
+          loadDramaList(0, false)
+        }
       }
     },
     onTasksSnapshot(nextTasks, nextLogs) {
@@ -532,8 +588,17 @@ async function submitPairCode() {
   }
 }
 
+let lastQueryAt = 0
+const MIN_QUERY_GAP_MS = 1000
+
 async function loadDramaList(page = 0, append = false) {
-  if (!wsClient || !desktopStatus.value.online) return
+  if (!wsClient || !desktopStatus.value.online || loadingDramas.value) return
+  const now = Date.now()
+  if (now - lastQueryAt < MIN_QUERY_GAP_MS) {
+    showToast('操作太快啦，请稍等 1 秒再试')
+    return
+  }
+  lastQueryAt = now
   loadingDramas.value = true
   dramaError.value = ''
   try {
@@ -607,11 +672,21 @@ async function cancelAllTasks() {
   if (!wsClient || cancellingTasks.value) return
   cancellingTasks.value = true
   try {
-    await wsClient.request('cmd.cancel_task', { scope: 'all' })
-    showToast('已发送取消指令')
+    const res = await wsClient.request<{ ok?: boolean; cancelled?: string[] }>('cmd.cancel_task', {
+      scope: 'all',
+    })
+    const cancelledList = Array.isArray(res?.cancelled) ? res.cancelled : []
+    showToast(
+      cancelledList.length > 0
+        ? '已发送终止指令，正在停止电脑端任务…'
+        : '当前电脑端没有正在运行的任务',
+    )
     await refreshTasks()
+    window.setTimeout(() => {
+      void refreshTasks()
+    }, 1800)
   } catch (err: any) {
-    showToast(err?.message || '取消失败')
+    showToast(err?.message || '终止失败')
   } finally {
     cancellingTasks.value = false
   }
@@ -718,6 +793,18 @@ onBeforeUnmount(() => {
 
 .log-line {
   word-break: break-all;
+}
+
+.running-banner {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(14, 165, 233, 0.08);
+}
+
+.running-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
 }
 
 .batch-modal-mask {

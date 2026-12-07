@@ -62,11 +62,13 @@ export interface PairedSession {
 
 export interface PlaybackState {
   paused: boolean
+  ended?: boolean
   currentTime: number
   duration: number
   width: number
   height: number
   readyState: number
+  playbackRate?: number
 }
 
 export interface BatchFinishedRecord {

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import socket
+import urllib.parse
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
@@ -63,10 +66,75 @@ class PairExchangeResponse(BaseModel):
     machine_name: str
 
 
+_TUN_OR_BENCH_NET = ipaddress.ip_network("198.18.0.0/15")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NET_192 = ipaddress.ip_network("192.168.0.0/16")
+_NET_10 = ipaddress.ip_network("10.0.0.0/8")
+_NET_172 = ipaddress.ip_network("172.16.0.0/12")
+
+
+def _score_lan_ipv4(ip_str: str) -> tuple[int, int] | None:
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ipaddress.AddressValueError:
+        return None
+    if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+        return None
+    # 排除代理 TUN / Clash Mihomo 虚拟网段（198.18.0.0/15）
+    if addr in _TUN_OR_BENCH_NET:
+        return None
+    non_gateway_host = 1 if addr.packed[-1] != 1 else 0
+    if addr in _NET_192:
+        return (4, non_gateway_host)
+    if addr in _NET_10:
+        return (3, non_gateway_host)
+    if addr in _NET_172:
+        return (2, non_gateway_host)
+    if addr in _CGNAT_NET:
+        return (0, non_gateway_host)
+    return (1, non_gateway_host)
+
+
+def _detect_lan_ipv4() -> str:
+    candidates: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in candidates:
+                candidates.append(ip)
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("223.5.5.5", 80))
+            udp_ip = sock.getsockname()[0]
+            if udp_ip not in candidates:
+                candidates.insert(0, udp_ip)
+    except OSError:
+        pass
+
+    scored: list[tuple[tuple[int, int], str]] = []
+    for ip in candidates:
+        score = _score_lan_ipv4(ip)
+        if score is not None:
+            scored.append((score, ip))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1]
+
+
 def _resolve_public_origin(request: Request) -> str:
     if settings.public_base_url:
         return settings.public_base_url.rstrip("/")
-    return str(request.base_url).rstrip("/")
+    origin = str(request.base_url).rstrip("/")
+    parsed = urllib.parse.urlparse(origin)
+    if parsed.hostname in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        lan_ip = _detect_lan_ipv4()
+        if lan_ip:
+            netloc = f"{lan_ip}:{parsed.port}" if parsed.port else lan_ip
+            return urllib.parse.urlunparse((parsed.scheme, netloc, "", "", "", ""))
+    return origin
 
 
 def _verify_mobile_user(token: str, db: Session) -> tuple[User, dict]:
@@ -331,6 +399,7 @@ async def desktop_remote_ws(
     machine_name: str = Query(default="我的电脑"),
 ):
     if not token:
+        await ws.accept()
         await ws.close(code=4401, reason="missing_token")
         return
 
@@ -340,6 +409,7 @@ async def desktop_remote_ws(
             user_id = user.id
             username = user.username
         except HTTPException as exc:
+            await ws.accept()
             await ws.close(code=4401, reason=str(exc.detail)[:80])
             return
 
@@ -372,6 +442,7 @@ async def mobile_remote_ws(
     token: str = Query(default=""),
 ):
     if not token:
+        await ws.accept()
         await ws.close(code=4401, reason="missing_token")
         return
 
@@ -383,6 +454,7 @@ async def mobile_remote_ws(
             session_id = str(payload.get("sid") or f"m-{uuid.uuid4().hex[:8]}")
             machine_id = str(payload.get("mid") or "")
         except HTTPException as exc:
+            await ws.accept()
             await ws.close(code=4401, reason=str(exc.detail)[:80])
             return
 

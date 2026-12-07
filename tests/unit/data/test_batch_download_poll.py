@@ -19,15 +19,15 @@ from app.data.services.series_list_client import SeriesListClient
 
 
 class TestTranscodePollInterval:
-    def test_intervals_follow_60_45_30(self):
+    def test_intervals_stay_around_one_minute(self):
         assert _transcode_poll_interval_sec(0) == 60
-        assert _transcode_poll_interval_sec(1) == 45
-        assert _transcode_poll_interval_sec(2) == 30
-        assert _transcode_poll_interval_sec(99) == 30
+        assert _transcode_poll_interval_sec(1) == 60
+        assert _transcode_poll_interval_sec(2) == 60
+        assert _transcode_poll_interval_sec(99) == 60
 
     def test_default_transcode_timeout_is_15_minutes(self):
         assert DEFAULT_TRANSCODE_TIMEOUT_MIN == 15
-        assert TRANSCODE_POLL_INTERVALS_SEC == (60, 45, 30)
+        assert TRANSCODE_POLL_INTERVALS_SEC == (60, 60, 60)
 
 
 class TestInterruptibleSleep:

@@ -71,6 +71,14 @@ class Config(MyQConfig):
     clip_trim_ep1_continued = ConfigItem(
         "Tools", "clip_trim_ep1_continued", True, BoolValidator()
     )
+    # 片尾异常检测：定格/闪光转场/结尾字样/黑屏，画面+语音双证据，自适应剪点
+    clip_trim_tail_anomaly = ConfigItem(
+        "Tools", "clip_trim_tail_anomaly", True, BoolValidator()
+    )
+    # 片尾检测使用语音识别：关闭后仅用画面判定，遇到「定格+对白」会误剪台词
+    clip_trim_tail_asr = ConfigItem(
+        "Tools", "clip_trim_tail_asr", True, BoolValidator()
+    )
     # 叠字预渲染提速：整串 drawtext（含辉光）预渲成一张 PNG，渲染只用一次 overlay
     clip_overlay_bake_png = ConfigItem(
         "Tools", "clip_overlay_bake_png", True, BoolValidator()
@@ -143,14 +151,14 @@ class Config(MyQConfig):
 
 # 客户端 config.json 未配置 base_url 时的默认服务端地址
 # 打包（正式）环境默认连正式服；源码开发环境默认连本地服务
-DEFAULT_API_BASE_URL = "http://129.204.86.63:7172"
+DEFAULT_API_BASE_URL = "https://dragon.vin"
 DEV_API_BASE_URL = "http://127.0.0.1:8000"
 
 
 YEAR = datetime.datetime.now().year
 AUTHOR = "dragon"
 AUTHOR_EMAIL = "857134647@qq.com"
-VERSION = '0.0.25'
+VERSION = '0.0.26'
 APP_NAME = "剪辑助手"
 FEEDBACK_URL = f"mailto:{AUTHOR_EMAIL}"
 

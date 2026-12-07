@@ -61,27 +61,51 @@ class DesktopRemoteBridge(QObject):
         self._invokeRequested.emit(fn, future)
         return future.result(timeout=timeout)
 
+    def _wire_download_vm(self, vd_vm: Any) -> None:
+        if self._wired_download:
+            return
+        self._wired_download = True
+        vd_vm.targetsChanged.connect(self._on_download_targets_changed)
+        vd_vm.targetProgressChanged.connect(self._on_download_progress_changed)
+        vd_vm.logAppended.connect(self._on_download_log)
+        vd_vm.errorOccurred.connect(self._on_download_error)
+
+    def _wire_clip_vm(self, ce_vm: Any) -> None:
+        if self._wired_clip:
+            return
+        self._wired_clip = True
+        ce_vm.stageProgressChanged.connect(self._on_clip_stage_progress)
+        ce_vm.batchExecutionStarted.connect(self._on_batch_started)
+        ce_vm.batchExecutionUpdated.connect(self._on_batch_updated)
+        ce_vm.batchExecutionTaskAppended.connect(self._on_batch_appended)
+        ce_vm.batchExecutionFinished.connect(self._on_batch_finished)
+
+    def _wire_loaded_pages(self) -> tuple[Any, Any]:
+        """仅挂载已加载页面的信号（不触发懒加载），用于接管桌面端已启动的任务。"""
+        vd_view = _loaded_view(getattr(self._window, "videoDownloadPage", None))
+        ce_view = _loaded_view(getattr(self._window, "clipEditPage", None))
+        vd_vm = getattr(vd_view, "vm", None) if vd_view is not None else None
+        ce_vm = getattr(ce_view, "vm", None) if ce_view is not None else None
+        if vd_vm is not None:
+            try:
+                self._wire_download_vm(vd_vm)
+            except Exception:
+                pass
+        if ce_vm is not None:
+            try:
+                self._wire_clip_vm(ce_vm)
+            except Exception:
+                pass
+        return vd_vm, ce_vm
+
     def _ensure_pages_wired(self) -> tuple[Any, Any]:
         vd_page = self._window.videoDownloadPage.ensure_loaded()
         ce_page = self._window.clipEditPage.ensure_loaded()
         vd_vm = vd_page.vm
         ce_vm = ce_page.vm
 
-        if not self._wired_download:
-            self._wired_download = True
-            vd_vm.targetsChanged.connect(self._on_download_targets_changed)
-            vd_vm.targetProgressChanged.connect(self._on_download_progress_changed)
-            vd_vm.logAppended.connect(self._on_download_log)
-            vd_vm.errorOccurred.connect(self._on_download_error)
-
-        if not self._wired_clip:
-            self._wired_clip = True
-            ce_vm.stageProgressChanged.connect(self._on_clip_stage_progress)
-            ce_vm.batchExecutionStarted.connect(self._on_batch_started)
-            ce_vm.batchExecutionUpdated.connect(self._on_batch_updated)
-            ce_vm.batchExecutionTaskAppended.connect(self._on_batch_appended)
-            ce_vm.batchExecutionFinished.connect(self._on_batch_finished)
-
+        self._wire_download_vm(vd_vm)
+        self._wire_clip_vm(ce_vm)
         return vd_vm, ce_vm
 
     def _upsert_task(
@@ -96,6 +120,7 @@ class DesktopRemoteBridge(QObject):
         to_ep: int | None = None,
         done: bool = False,
         failed: bool = False,
+        broadcast: bool = True,
     ) -> None:
         now = time.time()
         with self._lock:
@@ -118,7 +143,8 @@ class DesktopRemoteBridge(QObject):
                 oldest = sorted(self._tasks.items(), key=lambda kv: kv[1].get("updated_at", 0))
                 for k, _ in oldest[: len(self._tasks) - 40]:
                     self._tasks.pop(k, None)
-        self._push_tasks_snapshot()
+        if broadcast:
+            self._push_tasks_snapshot()
 
     def _push_tasks_snapshot(self, *, force: bool = False) -> None:
         now = time.monotonic()
@@ -343,33 +369,150 @@ class DesktopRemoteBridge(QObject):
         with self._lock:
             return list(self._logs[-30:])
 
+    def sync_live_tasks(self) -> None:
+        """同步桌面端已启动的下载/剪辑任务，确保手机端连接后能看到并终止正在运行的任务。"""
+        def _inspect():
+            vd_vm, ce_vm = self._wire_loaded_pages()
+            busy_download = bool(vd_vm is not None and getattr(vd_vm, "_active_tasks", 0) > 0)
+            busy_clip = bool(
+                ce_vm is not None
+                and (
+                    (hasattr(ce_vm, "is_batch_running") and ce_vm.is_batch_running())
+                    or getattr(ce_vm, "_active_tasks", 0) > 0
+                    or render_queue.is_busy()
+                )
+            )
+
+            if busy_download and vd_vm is not None:
+                targets = vd_vm.get_targets() if hasattr(vd_vm, "get_targets") else []
+                synced_any = False
+                for t in targets or []:
+                    status = str(getattr(t, "status", "") or "")
+                    name = str(getattr(t, "name", "") or "")
+                    if not name:
+                        continue
+                    done = status == "已完成"
+                    failed = status in ("失败", "已取消")
+                    stage = "download_done" if done else ("failed" if failed else "downloading")
+                    self._upsert_task(
+                        name,
+                        name=name,
+                        book_id=str((getattr(t, "extra", None) or {}).get("book_id") or ""),
+                        from_ep=getattr(t, "from_ep", None),
+                        to_ep=getattr(t, "to_ep", None),
+                        stage=stage,
+                        status_text=status or "正在下载",
+                        done=done,
+                        failed=failed,
+                        broadcast=False,
+                    )
+                    if not done and not failed:
+                        synced_any = True
+                if not synced_any:
+                    self._upsert_task(
+                        "__desktop_download__",
+                        name="电脑端下载任务",
+                        stage="downloading",
+                        status_text="电脑端正在执行下载任务",
+                        done=False,
+                        failed=False,
+                        broadcast=False,
+                    )
+            else:
+                with self._lock:
+                    self._tasks.pop("__desktop_download__", None)
+
+            if busy_clip and ce_vm is not None:
+                synced_clip = False
+                summary = getattr(ce_vm, "_current_batch_summary", None)
+                records = getattr(summary, "records", None) if summary is not None else None
+                if not records:
+                    records = getattr(ce_vm, "_active_batch_records", None)
+                for rec in records or []:
+                    name = str(getattr(rec, "project_name", "") or "")
+                    if not name:
+                        continue
+                    statuses = (
+                        getattr(rec, "transcribe_status", ""),
+                        getattr(rec, "plan_status", ""),
+                        getattr(rec, "render_status", ""),
+                    )
+                    cancelled = "cancelled" in statuses
+                    failed = "failed" in statuses
+                    done = all(s == "done" for s in statuses)
+                    if getattr(rec, "render_status", "") == "in_progress":
+                        stage, text = "rendering", "正在渲染导出"
+                    elif getattr(rec, "plan_status", "") == "in_progress":
+                        stage, text = "planning", "正在 AI 策划"
+                    elif getattr(rec, "transcribe_status", "") == "in_progress":
+                        stage, text = "transcribing", "正在语音转写"
+                    elif cancelled:
+                        stage, text = "failed", "已取消"
+                    elif failed:
+                        stage, text = "failed", str(getattr(rec, "error_msg", "") or "剪辑失败")
+                    elif done:
+                        stage, text = "done", "自动剪辑完成"
+                    else:
+                        stage, text = "clip_queued", "排队等待剪辑"
+                    self._upsert_task(
+                        name,
+                        name=name,
+                        stage=stage,
+                        status_text=text,
+                        done=done,
+                        failed=failed or cancelled,
+                        broadcast=False,
+                    )
+                    if not done and not failed and not cancelled:
+                        synced_clip = True
+
+                if not synced_clip:
+                    self._upsert_task(
+                        "__desktop_clip__",
+                        name="电脑端剪辑任务",
+                        stage="clipping",
+                        status_text="电脑端正在执行剪辑任务",
+                        done=False,
+                        failed=False,
+                        broadcast=False,
+                    )
+            else:
+                with self._lock:
+                    self._tasks.pop("__desktop_clip__", None)
+
+        try:
+            self.call_on_main(_inspect, timeout=5.0)
+        except Exception:
+            pass
+
     def get_desktop_status(self) -> dict[str, Any]:
         def _inspect():
+            vd_vm, ce_vm = self._wire_loaded_pages()
             busy_download = False
             busy_clip = False
             try:
-                vd_view = _loaded_view(self._window.videoDownloadPage)
-                if vd_view is not None:
-                    busy_download = vd_view.vm._active_tasks > 0
+                if vd_vm is not None:
+                    busy_download = getattr(vd_vm, "_active_tasks", 0) > 0
             except Exception:
                 pass
             try:
-                ce_view = _loaded_view(self._window.clipEditPage)
-                if ce_view is not None:
+                if ce_vm is not None:
                     busy_clip = (
-                        ce_view.vm.is_batch_running()
-                        or ce_view.vm._active_tasks > 0
+                        (hasattr(ce_vm, "is_batch_running") and ce_vm.is_batch_running())
+                        or getattr(ce_vm, "_active_tasks", 0) > 0
                         or render_queue.is_busy()
                     )
             except Exception:
                 pass
+            snapshot_active = sum(
+                1 for t in self.get_tasks_snapshot() if not t.get("done") and not t.get("failed")
+            )
+            live_active = max(snapshot_active, int(busy_download) + int(busy_clip))
             return {
                 "changdu_logged_in": is_auth_file_present(),
                 "busy_download": busy_download,
                 "busy_clip": busy_clip,
-                "active_task_count": sum(
-                    1 for t in self.get_tasks_snapshot() if not t.get("done") and not t.get("failed")
-                ),
+                "active_task_count": live_active,
             }
 
         try:
@@ -408,6 +551,7 @@ class DesktopRemoteBridge(QObject):
 
     def cancel_active_tasks(self, scope: str = "all") -> dict[str, Any]:
         def _do():
+            self._wire_loaded_pages()
             cancelled = []
             try:
                 vd_view = _loaded_view(self._window.videoDownloadPage)

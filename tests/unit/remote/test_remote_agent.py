@@ -76,9 +76,51 @@ def test_normalize_drama_and_episode():
     ep1 = normalize_episode_item({"item_id": "999", "order": 0, "chapter_name": "第1集", "need_pay": 0}, 0)
     ep2 = normalize_episode_item({"item_id": "1000", "order": 0, "chapter_name": "第2集", "need_pay": 0}, 1)
     ep3 = normalize_episode_item({"item_id": "1001", "order": 0, "chapter_name": "", "need_pay": 0}, 2)
-    assert ep1["order"] == 1 and ep1["item_id"] == "999"
+    ep_locked = normalize_episode_item(
+        {"item_id": "1002", "order": 0, "chapter_name": "第4集", "need_pay": 1, "can_get_player_info": False},
+        3,
+    )
+    ep_null = normalize_episode_item(
+        {"item_id": "1003", "order": 0, "chapter_name": "第5集", "can_get_player_info": None},
+        4,
+    )
+    assert ep1["order"] == 1 and ep1["item_id"] == "999" and ep1["can_play"] is True
     assert ep2["order"] == 2 and ep2["chapter_name"] == "第2集"
     assert ep3["order"] == 3 and ep3["chapter_name"] == "第3集"
+    assert ep_locked["can_play"] is False
+    assert ep_null["can_play"] is True
+
+
+def test_query_pool_filters_locked_episodes(monkeypatch):
+    from app.remote.changdu_query_pool import ChangduQueryPool
+
+    pool = ChangduQueryPool(idle_close_sec=60.0)
+    fake_client = type(
+        "FakeClient",
+        (),
+        {
+            "fetch_episode_info": staticmethod(
+                lambda _bid, _opts=None: {
+                    "code": 0,
+                    "data": {
+                        "total": 3,
+                        "data": [
+                            {"item_id": "1", "chapter_name": "第1集", "can_get_player_info": True},
+                            {"item_id": "2", "chapter_name": "第2集", "can_get_player_info": False},
+                            {"item_id": "3", "chapter_name": "第3集", "can_get_player_info": True},
+                        ],
+                    },
+                }
+            )
+        },
+    )()
+    monkeypatch.setattr(pool, "_ensure_client", lambda: fake_client)
+    try:
+        res = pool.get_episodes("b1")
+        assert [ep["item_id"] for ep in res["episodes"]] == ["1", "3"]
+        assert res["total"] == 3
+    finally:
+        pool.shutdown()
 
 
 def test_remote_agent_dispatches_search_and_start_clip():
@@ -279,3 +321,79 @@ def test_batch_finished_event_and_remote_close_dialog(qapp, qtbot):
     assert batch_dlg.result() == QDialog.DialogCode.Accepted
     assert any(e.get("type") == "event.batch_dialog_closed" for e in events)
     agent.stop()
+
+
+def test_desktop_bridge_syncs_desktop_started_tasks_and_cancels(qapp):
+    from types import SimpleNamespace
+    from app.data.models.batch_execution_record import BatchExecutionSummary, DramaTimingRecord
+    from app.remote.desktop_bridge import DesktopRemoteBridge
+
+    cancelled = []
+
+    class _DummySignal:
+        def connect(self, _cb):
+            pass
+
+    rec = DramaTimingRecord(
+        project_id="p2",
+        project_name="桌面端正在剪辑剧",
+        episode_count=10,
+        transcribe_status="done",
+        plan_status="done",
+        render_status="in_progress",
+    )
+    summary = BatchExecutionSummary(task_type="all", records=[rec])
+    dl_target = SimpleNamespace(
+        name="桌面端正在下载剧",
+        from_ep=1,
+        to_ep=10,
+        status="下载中 40%",
+        extra={"book_id": "b99"},
+    )
+    vd_vm = SimpleNamespace(
+        _active_tasks=1,
+        get_targets=lambda: [dl_target],
+        request_cancel=lambda: cancelled.append("download"),
+        targetsChanged=_DummySignal(),
+        targetProgressChanged=_DummySignal(),
+        logAppended=_DummySignal(),
+        errorOccurred=_DummySignal(),
+    )
+    ce_vm = SimpleNamespace(
+        _active_tasks=1,
+        is_batch_running=lambda: True,
+        _current_batch_summary=summary,
+        request_cancel=lambda: cancelled.append("clip"),
+        stageProgressChanged=_DummySignal(),
+        batchExecutionStarted=_DummySignal(),
+        batchExecutionUpdated=_DummySignal(),
+        batchExecutionTaskAppended=_DummySignal(),
+        batchExecutionFinished=_DummySignal(),
+    )
+    win = SimpleNamespace(
+        videoDownloadPage=SimpleNamespace(_real_view=SimpleNamespace(vm=vd_vm)),
+        clipEditPage=SimpleNamespace(_real_view=SimpleNamespace(vm=ce_vm, _batch_dialog=None)),
+    )
+
+    events = []
+    bridge = DesktopRemoteBridge(win, on_event=events.append, parent=None)
+    bridge.call_on_main = lambda fn, timeout=10.0: fn()  # type: ignore[method-assign]
+
+    # 手机端刚连上时同步桌面端已运行的任务
+    bridge.sync_live_tasks()
+    snap = bridge.get_tasks_snapshot()
+    names = {t["name"]: t for t in snap}
+    assert "桌面端正在下载剧" in names
+    assert names["桌面端正在下载剧"]["stage"] == "downloading"
+    assert "桌面端正在剪辑剧" in names
+    assert names["桌面端正在剪辑剧"]["stage"] == "rendering"
+
+    st = bridge.get_desktop_status()
+    assert st["busy_download"] is True
+    assert st["busy_clip"] is True
+    assert st["active_task_count"] >= 2
+
+    res = bridge.cancel_active_tasks("all")
+    assert res["ok"] is True
+    assert set(res["cancelled"]) == {"download", "clip"}
+    assert set(cancelled) == {"download", "clip"}

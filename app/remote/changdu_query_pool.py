@@ -10,7 +10,15 @@ from concurrent.futures import Future
 from typing import Any, Callable
 
 from app.common.my_logger import my_logger as logger
+from app.data.services.changdu_browser import default_headless
 from app.data.services.changdu_login_service import is_auth_file_present
+from app.data.services.changdu_rate_guard import (
+    AUTH_EXPIRED,
+    RATE_LIMIT,
+    ChangduApiError,
+    classify_changdu_error,
+    rate_guard,
+)
 from app.data.services.series_list_client import SeriesListClient
 
 IDLE_CLOSE_SEC = 600.0  # 10 分钟无查询自动关闭无头浏览器释放内存
@@ -66,12 +74,15 @@ def normalize_episode_item(raw: dict[str, Any], index: int) -> dict[str, Any]:
         ep_num = index + 1
     if not chapter_name:
         chapter_name = f"第{ep_num}集"
+    raw_can_play = raw.get("can_get_player_info")
+    # 对齐常读前端逻辑：can_get_player_info 为 null/缺失时视为可播，仅显式 False 视为锁定
+    can_play = True if raw_can_play is None else bool(raw_can_play)
     return {
         "item_id": str(raw.get("item_id") or ""),
         "order": ep_num,
         "chapter_name": chapter_name,
         "need_pay": bool(raw.get("need_pay")),
-        "can_play": bool(raw.get("can_get_player_info", True)),
+        "can_play": can_play,
     }
 
 
@@ -82,6 +93,7 @@ class ChangduQueryPool:
         self._idle_close_sec = idle_close_sec
         self._queue: queue.Queue = queue.Queue()
         self._client: SeriesListClient | None = None
+        self._client_auth_version: int = -1
         self._last_used: float = 0.0
         self._cache: dict[str, tuple[float, Any]] = {}
         self._cache_lock = threading.Lock()
@@ -122,18 +134,26 @@ class ChangduQueryPool:
     def _ensure_client(self) -> SeriesListClient:
         if not is_auth_file_present():
             self._close_client()
+            rate_guard.mark_auth_invalid("电脑端尚未登录常读平台")
             raise RuntimeError("电脑端尚未登录常读平台，请先在电脑「视频下载」页完成登录")
-        if self._client is not None:
+        rate_guard.ensure_ready()
+        auth_ver = rate_guard.sync_auth_file()
+        if self._client is not None and auth_ver == self._client_auth_version:
             return self._client
-        client = SeriesListClient(headless=True)
+        if self._client is not None:
+            self._close_client()
+            self.clear_cache()
+        client = SeriesListClient(headless=default_headless())
         client.init()
         self._client = client
+        self._client_auth_version = auth_ver
         self._last_used = time.monotonic()
         return client
 
     def _close_client(self) -> None:
         client = self._client
         self._client = None
+        self._client_auth_version = -1
         if client is not None:
             try:
                 client.close()
@@ -160,11 +180,11 @@ class ChangduQueryPool:
             try:
                 result = func()
             except Exception as exc:
-                # 浏览器异常/断开时重置实例，下次自动重建
-                msg = str(exc)
+                # 仅在浏览器页面/上下文真实断开时回收实例；登录失效或限流由 rate_guard 熔断，避免冷启动风暴
+                msg = str(exc).lower()
                 if any(
-                    k in msg.lower()
-                    for k in ("target closed", "browser", "empty body", "session", "登录", "过期")
+                    k in msg
+                    for k in ("target closed", "browser", "has been closed", "execution context was destroyed")
                 ):
                     self._close_client()
                 future.set_exception(exc)
@@ -185,20 +205,40 @@ class ChangduQueryPool:
 
     def check_auth(self) -> dict[str, Any]:
         if not is_auth_file_present():
+            rate_guard.mark_auth_invalid("未登录常读平台")
             return {"logged_in": False, "message": "未登录常读平台"}
+        rem = rate_guard.cooldown_remaining()
+        if rem > 0:
+            return {
+                "logged_in": True,
+                "message": f"常读平台限流冷却中（剩余约 {int(rem) + 1} 秒），暂未重复校验",
+            }
 
         def _do():
             client = self._ensure_client()
             res = client.check_auth()
             ok = bool(res.get("ok"))
+            if not ok:
+                msg = str(res.get("message") or "登录已过期")
+                kind = classify_changdu_error(code=res.get("code"), message=msg)
+                if kind == AUTH_EXPIRED:
+                    rate_guard.mark_auth_invalid(msg)
+                elif kind == RATE_LIMIT:
+                    rate_guard.trip_cooldown(reason=msg)
+                return {"logged_in": False, "message": msg, "total": res.get("total")}
+            rate_guard.mark_auth_valid()
             return {
-                "logged_in": ok,
-                "message": "登录态有效" if ok else str(res.get("message") or "登录已过期"),
+                "logged_in": True,
+                "message": "登录态有效",
                 "total": res.get("total"),
             }
 
         try:
             return self._submit(_do, timeout=60.0)
+        except ChangduApiError as exc:
+            if exc.is_rate_limit:
+                return {"logged_in": True, "message": str(exc)}
+            return {"logged_in": False, "message": str(exc)}
         except Exception as exc:
             return {"logged_in": False, "message": str(exc)}
 
@@ -230,7 +270,11 @@ class ChangduQueryPool:
                 }
             )
             if raw.get("code") not in (0, None):
-                raise RuntimeError(str(raw.get("message") or f"常读返回异常 code={raw.get('code')}"))
+                msg = str(raw.get("message") or f"常读返回异常 code={raw.get('code')}")
+                kind = classify_changdu_error(code=raw.get("code"), message=msg)
+                if kind == AUTH_EXPIRED:
+                    rate_guard.mark_auth_invalid(msg)
+                raise ChangduApiError(msg, kind=kind, code=raw.get("code"))
             inner = raw.get("data") or {}
             rows = inner.get("data") or []
             total = int(inner.get("total") or len(rows))
@@ -269,17 +313,15 @@ class ChangduQueryPool:
             raw = client.search_by_name(
                 kw, {"page_index": str(page), "page_size": str(page_size)}
             )
+            if raw.get("code") not in (0, None):
+                msg = str(raw.get("message") or f"常读返回异常 code={raw.get('code')}")
+                kind = classify_changdu_error(code=raw.get("code"), message=msg)
+                if kind == AUTH_EXPIRED:
+                    rate_guard.mark_auth_invalid(msg)
+                raise ChangduApiError(msg, kind=kind, code=raw.get("code"))
             inner = raw.get("data") or {}
             rows = inner.get("data") or []
             total = int(inner.get("total") or len(rows))
-            if not rows and page == 0:
-                try:
-                    raw2 = client._search_by_name_via_ui_trigger(kw)
-                    inner2 = raw2.get("data") or {}
-                    rows = inner2.get("data") or []
-                    total = int(inner2.get("total") or len(rows))
-                except Exception:
-                    pass
             result = {
                 "keyword": kw,
                 "items": [normalize_drama_item(r) for r in rows],
@@ -292,7 +334,7 @@ class ChangduQueryPool:
 
         return self._submit(_do)
 
-    def get_episodes(self, book_id: str, *, page_size: int = 100) -> dict[str, Any]:
+    def get_episodes(self, book_id: str, *, page_size: int = 30) -> dict[str, Any]:
         bid = str(book_id or "").strip()
         if not bid:
             raise ValueError("book_id 不能为空")
@@ -307,13 +349,20 @@ class ChangduQueryPool:
             raw = client.fetch_episode_info(
                 bid, {"page_index": "0", "page_size": str(page_size)}
             )
+            if raw.get("code") not in (0, None):
+                msg = str(raw.get("message") or f"常读返回异常 code={raw.get('code')}")
+                kind = classify_changdu_error(code=raw.get("code"), message=msg)
+                if kind == AUTH_EXPIRED:
+                    rate_guard.mark_auth_invalid(msg)
+                raise ChangduApiError(msg, kind=kind, code=raw.get("code"))
             inner = raw.get("data") or {}
             rows = inner.get("data") or []
-            episodes = [normalize_episode_item(r, idx) for idx, r in enumerate(rows)]
+            all_episodes = [normalize_episode_item(r, idx) for idx, r in enumerate(rows)]
+            playable_episodes = [ep for ep in all_episodes if ep.get("can_play", True)]
             result = {
                 "book_id": bid,
-                "total": int(inner.get("total") or len(episodes)),
-                "episodes": episodes,
+                "total": int(inner.get("total") or len(all_episodes)),
+                "episodes": playable_episodes,
             }
             self._set_cache(cache_key, result, ttl=300.0)
             return result

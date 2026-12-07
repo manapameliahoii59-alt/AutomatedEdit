@@ -60,11 +60,12 @@ class ClipSettingsDialog(QDialog):
         self._trim_switch.setOffText("关")
         self._trim_switch.setChecked(bool(cfg.clip_trim_ep1_continued.value))
         self._trim_switch.setToolTip(
-            "检测到第一集片尾「未完待续」时自动裁掉最后 3 秒；未检测到则不裁"
+            "检测片尾的画面定格、黑屏和「未完待续」类字样，按内容决定裁多少；\n"
+            "台词一直说到片尾时判为正常结尾，不裁，避免把最后一句对白剪断。"
         )
         row.addWidget(self._trim_switch)
         row.addStretch(1)
-        form.addRow("去掉未完待续：", row)
+        form.addRow("去掉片尾异常：", row)
 
         row_auto_select = QHBoxLayout()
         self._auto_select_switch = SwitchButton(self)

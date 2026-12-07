@@ -127,8 +127,10 @@ export class RemoteWsClient {
     const url = `${proto}//${location.host}/ws/remote/mobile?token=${encodeURIComponent(this.token)}`
     const ws = new WebSocket(url)
     this.ws = ws
+    let opened = false
 
     ws.onopen = () => {
+      opened = true
       this.backoffMs = 1500
       this.callbacks.onWsState?.(true)
       if (this.pingTimer !== null) clearInterval(this.pingTimer)
@@ -198,8 +200,23 @@ export class RemoteWsClient {
       this.callbacks.onWsState?.(false)
       if (ev.code === 4401 || ev.code === 4001) {
         this.closed = true
-        this.callbacks.onRevoked?.('手机配对已失效，请重新扫码配对')
+        this.callbacks.onRevoked?.(ev.reason || '手机登录已失效，请重新登录或扫码配对')
         return
+      }
+      if (!opened && !this.closed && this.token) {
+        // 兼容反向代理或旧服务端在握手阶段直接拒绝（返回 1006 而非 4401）的情况，主动探测一次鉴权接口
+        const curToken = this.token
+        fetch('/api/remote/ice-servers', {
+          headers: { Authorization: `Bearer ${curToken}` },
+        })
+          .then(async (res) => {
+            if (res.status === 401 && !this.closed && this.token === curToken) {
+              const body = await res.json().catch(() => ({}))
+              this.disconnect()
+              this.callbacks.onRevoked?.(body.detail || '手机登录已失效，请重新登录或扫码配对')
+            }
+          })
+          .catch(() => {})
       }
       if (!this.closed) {
         const delay = this.backoffMs

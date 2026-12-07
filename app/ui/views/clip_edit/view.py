@@ -312,7 +312,7 @@ class ClipEditPage(ScrollArea):
             FIF.SETTING, "设置", self.scroll_widget
         )
         self.clip_settings_btn.setToolTip(
-            "显卡加速、导入自动全选、去掉未完待续及成片分辨率设置"
+            "显卡加速、导入自动全选、去掉片尾异常及成片分辨率设置"
         )
         self.clip_settings_btn.clicked.connect(self._open_clip_settings)
         if self.encode_settings_btn is not None:
@@ -1068,7 +1068,7 @@ class ClipEditPage(ScrollArea):
         engine_label = dict(RENDER_ENGINE_CHOICES).get(render_engine, render_engine)
         show_toast(
             self,
-            f"显卡加速检测：{'开' if enable_gpu else '关'} · 自动重试失败项：{'开' if auto_retry else '关'} · 导入后全选：{'开' if auto_select else '关'} · 去掉未完待续：{'开' if enabled else '关'} · 分辨率：{resolution_label} · 引擎：{engine_label}",
+            f"显卡加速检测：{'开' if enable_gpu else '关'} · 自动重试失败项：{'开' if auto_retry else '关'} · 导入后全选：{'开' if auto_select else '关'} · 去掉片尾异常：{'开' if enabled else '关'} · 分辨率：{resolution_label} · 引擎：{engine_label}",
             title="设置",
         )
 

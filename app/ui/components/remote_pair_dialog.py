@@ -48,6 +48,7 @@ class RemotePairDialog(MessageBoxBase):
         super().__init__(parent)
         self._agent = agent
         self._pair_url = ""
+        self._mobile_url = ""
         self._pair_code = ""
         self._initial_mobile_count = int(getattr(agent, "mobile_count", 0) or 0)
         self._initial_connect_seq = int(getattr(agent, "mobile_connect_seq", 0) or 0)
@@ -64,8 +65,8 @@ class RemotePairDialog(MessageBoxBase):
         self.codeLabel = StrongBodyLabel("正在获取配对码…", self)
         self.codeLabel.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.urlHintLabel = CaptionLabel(
-            "用手机浏览器（推荐 Safari / Chrome）扫码，或在手机页输入上方 6 位配对码即可绑定本机。\n"
-            "手机端采用独立配对令牌，不会把电脑端踢下线。",
+            "手机浏览器可直接打开网址并用电脑端账号密码登录（30 天免重登，无需每次扫码）；\n"
+            "也可直接扫码或输入上方 6 位配对码快速绑定，不会把电脑端踢下线。",
             self,
         )
         self.urlHintLabel.setWordWrap(True)
@@ -168,9 +169,16 @@ class RemotePairDialog(MessageBoxBase):
             self.refreshBtn.setEnabled(True)
             code = str(data.get("code") or "")
             pair_url = str(data.get("pair_url") or "")
+            mobile_url = str(data.get("mobile_url") or "")
             self._pair_code = code
             self._pair_url = pair_url
+            self._mobile_url = mobile_url
             self.codeLabel.setText(f"配对码：{code}（5 分钟内有效）")
+            if mobile_url:
+                self.urlHintLabel.setText(
+                    f"手机访问地址：{mobile_url}\n"
+                    "支持直接用电脑端账号密码登录（30 天免重登，无需每次扫码），也可扫码绑定。"
+                )
             pix = _render_qr_pixmap(pair_url or code)
             if not pix.isNull():
                 self.qrLabel.setPixmap(pix)
@@ -191,12 +199,13 @@ class RemotePairDialog(MessageBoxBase):
         task_manager.submit_task(_do, on_success=_on_ok, on_error=_on_err)
 
     def _copy_url(self) -> None:
-        if not self._pair_url:
+        target_url = self._mobile_url or self._pair_url
+        if not target_url:
             return
-        QApplication.clipboard().setText(self._pair_url)
+        QApplication.clipboard().setText(target_url)
         InfoBar.success(
             "已复制",
-            f"已复制手机配对链接：{self._pair_url}",
+            f"已复制手机访问地址：{target_url}",
             parent=self,
             position=InfoBarPosition.TOP,
             duration=2500,

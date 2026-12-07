@@ -141,7 +141,17 @@ class RemoteAgent:
             return
         try:
             raw = json.dumps(data, ensure_ascii=False)
-            asyncio.run_coroutine_threadsafe(ws.send(raw), loop)
+            fut = asyncio.run_coroutine_threadsafe(ws.send(raw), loop)
+
+            def _on_done(f):
+                try:
+                    exc = f.exception()
+                except Exception:
+                    return
+                if exc is not None:
+                    logger.warning("异步发送远程消息失败 ({}): {}", data.get("type"), exc)
+
+            fut.add_done_callback(_on_done)
         except Exception as exc:
             logger.debug("发送远程消息失败: {}", exc)
 
@@ -236,6 +246,8 @@ class RemoteAgent:
     def _push_initial_tasks(self) -> None:
         if self._bridge is None:
             return
+        if hasattr(self._bridge, "sync_live_tasks"):
+            self._bridge.sync_live_tasks()
         self.send_message(
             {
                 "type": "event.tasks_snapshot",
@@ -262,6 +274,8 @@ class RemoteAgent:
             self._notify_conn_state(self._connected, count)
             if count > 0:
                 self._executor.submit(self.push_desktop_status)
+                if self._bridge is not None:
+                    self._executor.submit(self._push_initial_tasks)
             return
 
         if msg_type == "event.mobile_disconnected":
@@ -277,6 +291,9 @@ class RemoteAgent:
             return
         if msg_type == "rtc.control":
             self._preview_streamer.handle_control(mobile_sid, payload)
+            return
+        if msg_type == "rtc.diag":
+            logger.warning("手机端试看诊断: {}", payload)
             return
         if msg_type == "rtc.preview_stop":
             self._preview_streamer.stop_preview(mobile_sid or None)
@@ -368,7 +385,7 @@ class RemoteAgent:
             if msg_type == "cmd.get_episodes":
                 res = self._query_pool.get_episodes(
                     str(payload.get("book_id") or ""),
-                    page_size=int(payload.get("page_size", 100)),
+                    page_size=int(payload.get("page_size", 30)),
                 )
                 self._reply(req_id, mobile_sid, "resp.get_episodes", res)
                 return
@@ -385,6 +402,8 @@ class RemoteAgent:
                 if self._bridge is None:
                     self._reply(req_id, mobile_sid, "resp.get_tasks", {"tasks": [], "logs": []})
                     return
+                if hasattr(self._bridge, "sync_live_tasks"):
+                    self._bridge.sync_live_tasks()
                 self._reply(
                     req_id,
                     mobile_sid,
@@ -394,6 +413,7 @@ class RemoteAgent:
                         "logs": self._bridge.get_recent_logs(),
                     },
                 )
+                self.push_desktop_status()
                 return
 
             if msg_type == "cmd.cancel_task":
@@ -402,6 +422,7 @@ class RemoteAgent:
                 res = self._bridge.cancel_active_tasks(str(payload.get("scope") or "all"))
                 self._reply(req_id, mobile_sid, "resp.cancel_task", res)
                 self.push_desktop_status()
+                self._push_initial_tasks()
                 return
 
             if msg_type == "cmd.close_batch_dialog":
@@ -412,8 +433,9 @@ class RemoteAgent:
                 return
 
             if msg_type == "rtc.preview_start":
+                mode = str(payload.get("mode") or "webrtc")
                 ice_servers = payload.get("ice_servers")
-                if not ice_servers:
+                if mode == "webrtc" and not ice_servers:
                     try:
                         ice_servers = get_api().get_remote_ice_servers()
                     except Exception:
@@ -424,6 +446,8 @@ class RemoteAgent:
                     episode_order=int(payload.get("episode_order") or 1),
                     ice_servers=ice_servers,
                     quality=str(payload.get("quality") or "sd"),
+                    mode=mode,
+                    mime_type=str(payload.get("mime_type") or ""),
                 )
                 self._reply(req_id, mobile_sid, "resp.preview_start", res)
                 return

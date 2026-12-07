@@ -418,12 +418,33 @@ def bundle_config() -> None:
     print("Bundled clean default config.json (no credentials)")
 
 
+def _remove_bulk_dir(path: Path, name: str) -> None:
+    """删除 dist 中的无用大目录；批量删除被安全策略拦截时降级为改名移出 dist。
+
+    某些环境（如启用了删除防护/杀软实时扫描）会拒绝 shutil.rmtree 针对上万文件的
+    批量删除，导致整个构建中断。此处退化为 rename（单次元数据操作），
+    保证 dist 依然纯净（安装包不会带上这些文件），残留目录可在构建后手动清理。
+    """
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        trash_root = OUT_DIR / ".cleanup_trash"
+        trash_root.mkdir(parents=True, exist_ok=True)
+        trash = trash_root / f"{name.replace('/', '_')}-{int(time.time())}"
+        try:
+            path.rename(trash)
+            print(f"Moved unused out of dist (delete blocked: {exc}): {name} -> {trash}")
+        except OSError as move_exc:
+            print(f"Warning: failed to remove or move {name}: {move_exc}")
+    else:
+        print(f"Removed unused: {name}")
+
+
 def cleanup_dist() -> None:
     for name in CLEANUP_DIRS:
         path = DIST_DIR.joinpath(*name.split("/"))
         if path.is_dir():
-            shutil.rmtree(path)
-            print(f"Removed unused: {name}")
+            _remove_bulk_dir(path, name)
         elif path.is_file():
             path.unlink()
             print(f"Removed unused: {name}")

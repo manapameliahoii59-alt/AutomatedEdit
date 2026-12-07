@@ -193,6 +193,8 @@ class RenderContext:
     probe_cache: dict[str, float | bool] = field(default_factory=dict)
     scene_cache: dict = field(default_factory=dict)
     continued_card_hits: dict[str, bool] = field(default_factory=dict)
+    # 片尾异常检测结果缓存：绝对路径 -> TailVerdict
+    tail_verdicts: dict[str, object] = field(default_factory=dict)
     # 阶段B：跨方案共享的「公共前缀」缓存（key -> 已编码文件路径）
     prefix_cache: dict = field(default_factory=dict)
     # 使用次数 >= 2 的公共前缀 key 集合；非空时才启用前缀复用
@@ -929,6 +931,88 @@ class RenderService:
             )
             out.append(replace(segment, end=cut_at))
         return out
+
+    @staticmethod
+    def _trim_episode_tail_anomaly(
+        ffmpeg,
+        ffprobe,
+        ctx: RenderContext,
+        segments: list[ClipSegment],
+    ) -> list[ClipSegment]:
+        """片尾异常检测：画面 + 语音双证据，自适应剪点，不做「只处理第一集」的限制。
+
+        与旧逻辑的区别：不再固定裁 3 秒，而是先找异常段起点，再看台词是否延续；
+        台词说到片尾时判为「定格对白」保留原样，避免把最后一句对白剪断。
+        """
+        from app.common.config import cfg
+        from app.common.continued_card import covers_tail
+        from app.common.tail_anomaly import WINDOW_SECONDS, analyze_tail
+
+        if not bool(getattr(cfg.clip_trim_tail_anomaly, "value", True)):
+            return segments
+        use_asr = bool(getattr(cfg.clip_trim_tail_asr, "value", True))
+
+        out: list[ClipSegment] = []
+        for segment in segments:
+            src_path = os.path.join(ctx.project_path, segment.episode)
+            duration = RenderService._probe_duration(ffprobe, src_path, ctx.probe_cache)
+            if not covers_tail(segment.end, duration, tail=WINDOW_SECONDS):
+                out.append(segment)
+                continue
+            cache_key = os.path.normcase(os.path.abspath(src_path))
+            verdict = ctx.tail_verdicts.get(cache_key)
+            if verdict is None:
+                verdict = analyze_tail(
+                    ffmpeg=ffmpeg,
+                    ffprobe=ffprobe,
+                    video_path=src_path,
+                    duration=duration,
+                    use_asr=use_asr,
+                )
+                ctx.tail_verdicts[cache_key] = verdict
+            if verdict.decision == "none":
+                out.append(segment)
+                continue
+            if verdict.decision == "review":
+                voice = verdict.last_voice_end
+                detail = f"，台词到 {voice:.2f}s" if voice is not None else ""
+                _safe_print(
+                    f"   ⚠️ 片尾疑似定格对白，保留未剪: {segment.episode}"
+                    f"（片长 {duration:.2f}s{detail}）"
+                )
+                out.append(segment)
+                continue
+            cut_at = verdict.cut_point
+            if cut_at is None or float(cut_at) <= float(segment.start) + MIN_CUT_DURATION:
+                _safe_print(f"   ⚠️ 片尾剪点与入点重叠，跳过: {segment.episode}")
+                out.append(segment)
+                continue
+            if segment.end is not None and cut_at >= float(segment.end):
+                out.append(segment)
+                continue
+            _safe_print(
+                f"   片尾异常已裁: {segment.episode} {duration:.2f}s -> {cut_at:.2f}s"
+                f"（{'/'.join(verdict.reasons)}）"
+            )
+            out.append(replace(segment, end=cut_at))
+        return out
+
+    @staticmethod
+    def _trim_tail_for_render(ffmpeg, ffprobe, ctx: RenderContext, segments: list[ClipSegment]):
+        """按配置选择片尾处理方式。
+
+        clip_trim_ep1_continued 是界面上的总开关；clip_trim_tail_anomaly 决定用
+        新逻辑（画面+语音双证据、自适应剪点）还是旧逻辑（第一集、固定裁 3 秒）。
+        """
+        from app.common.config import cfg
+
+        if not bool(getattr(cfg.clip_trim_ep1_continued, "value", True)):
+            return segments
+        if bool(getattr(cfg.clip_trim_tail_anomaly, "value", True)):
+            return RenderService._trim_episode_tail_anomaly(ffmpeg, ffprobe, ctx, segments)
+        return RenderService._trim_first_episode_continued_card(
+            ffmpeg, ffprobe, ctx, segments
+        )
 
     @staticmethod
     def _estimate_segment_duration(
@@ -2283,13 +2367,13 @@ class RenderService:
             _safe_print("⚠️ 无效片段配置，跳过", flush=True)
             return False, 0.0
 
-        # 拆分「公共前缀」与「后续尾部」，分别做未完待续裁剪
+        # 拆分「公共前缀」与「后续尾部」，分别做片尾异常裁剪
         prefix_key = RenderService._prefix_key(config, speed, ctx.prefix_keys)
         n_prefix = len(prefix_key[0]) if prefix_key is not None else len(config.get("full_episodes") or [])
-        prefix_segments = RenderService._trim_first_episode_continued_card(
+        prefix_segments = RenderService._trim_tail_for_render(
             ffmpeg, ffprobe, ctx, all_segments[:n_prefix]
         )
-        tail_segments = RenderService._trim_first_episode_continued_card(
+        tail_segments = RenderService._trim_tail_for_render(
             ffmpeg, ffprobe, ctx, all_segments[n_prefix:]
         )
         segments = prefix_segments + tail_segments

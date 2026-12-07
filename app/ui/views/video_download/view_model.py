@@ -25,6 +25,12 @@ from app.data.services.changdu_login_service import (
     run_changdu_login,
 )
 from app.data.services.changdu_paths import resolve_video_download_root
+from app.data.services.changdu_rate_guard import (
+    AUTH_EXPIRED,
+    RATE_LIMIT,
+    ChangduApiError,
+    rate_guard,
+)
 from app.data.services.series_list_client import SeriesListClient
 from app.data.services.usage_service import UsageService
 from app.data.services.quota_service import QuotaService
@@ -240,6 +246,7 @@ class VideoDownloadViewModel(ViewModel):
     def _relogin_changdu_after_expired(self, detail: str = "") -> None:
         """清除失效登录态并打开浏览器，引导用户重新登录。"""
         clear_auth_file()
+        rate_guard.mark_auth_invalid(detail or "登录已过期")
         self.authStatusChanged.emit(False, "登录已过期")
         if detail:
             self._append_log(f"⚠️ 登录态失效：{detail}")
@@ -265,6 +272,7 @@ class VideoDownloadViewModel(ViewModel):
 
         def _on_success(path: str):
             self._remove_task()
+            rate_guard.mark_auth_valid(Path(path))
             self.refresh_auth_status()
             self.messageReceived.emit("登录成功")
 
@@ -320,6 +328,7 @@ class VideoDownloadViewModel(ViewModel):
         if not clear_auth_file():
             self.messageReceived.emit("当前没有可删除的登录态")
             return
+        rate_guard.mark_auth_invalid("登录态已删除")
         self.refresh_auth_status()
         self.messageReceived.emit("登录态已删除")
 
@@ -341,6 +350,14 @@ class VideoDownloadViewModel(ViewModel):
             return
         if not is_auth_file_present():
             self._relogin_changdu_after_expired("未找到登录态")
+            return
+        try:
+            rate_guard.ensure_ready()
+        except ChangduApiError as exc:
+            if exc.is_auth_error:
+                self._relogin_changdu_after_expired(str(exc))
+            else:
+                self.errorOccurred.emit(str(exc))
             return
         if self._active_tasks > 0:
             self.messageReceived.emit("当前有任务进行中，请稍候")
@@ -367,7 +384,7 @@ class VideoDownloadViewModel(ViewModel):
                         if i > 0:
                             import random
                             import time
-                            time.sleep(random.uniform(0.6, 1.3))
+                            time.sleep(random.uniform(0.8, 1.6))
                         try:
                             drama = client.find_drama_by_name(name)
                             results.append(
@@ -377,6 +394,12 @@ class VideoDownloadViewModel(ViewModel):
                                     "matched_name": drama.get("series_name") or name,
                                     "drama_meta": drama,
                                 }
+                            )
+                        except ChangduApiError as exc:
+                            if exc.kind in (RATE_LIMIT, AUTH_EXPIRED):
+                                raise
+                            results.append(
+                                {"input_name": name, "ok": False, "error": str(exc)}
                             )
                         except RuntimeError as exc:
                             if self._is_cancelled() or "已取消" in str(exc):
@@ -509,6 +532,14 @@ class VideoDownloadViewModel(ViewModel):
     def start_download(self, *, create_only: bool = False, download_only: bool = False) -> None:
         if not is_auth_file_present():
             self._relogin_changdu_after_expired("未找到登录态")
+            return
+        try:
+            rate_guard.ensure_ready()
+        except ChangduApiError as exc:
+            if exc.is_auth_error:
+                self._relogin_changdu_after_expired(str(exc))
+            else:
+                self.errorOccurred.emit(str(exc))
             return
         if not download_only and not self._targets:
             self.errorOccurred.emit("请先添加下载剧目")

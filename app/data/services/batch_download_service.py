@@ -14,12 +14,23 @@ from typing import Any, Callable
 
 from app.common.error_sanitizer import sanitize_transcribe_error
 from app.common.runtime import is_dev_runtime
+from app.data.services.changdu_browser import default_headless
 from app.data.services.changdu_paths import (
     DEFAULT_DOWNLOAD_DIR,
     DONE_FILE,
     LOG_FILE,
     PENDING_FILE,
     ensure_changdu_dirs,
+)
+from app.data.services.changdu_rate_guard import (
+    AUTH_EXPIRED,
+    DAILY_LIMIT,
+    DUPLICATE_TASK,
+    QUEUE_FULL,
+    RATE_LIMIT,
+    ChangduApiError,
+    classify_changdu_error,
+    rate_guard,
 )
 from app.data.services.drama_folder_service import DramaFolderError, scan_drama_folder
 from app.data.services.series_list_client import (
@@ -39,10 +50,10 @@ DEFAULT_MIN_SPEED_KBPS = 300
 DEFAULT_WARMUP_SEC = 20
 DEFAULT_STALL_SEC = 45
 DEFAULT_SLOW_WINDOW_SEC = 30
-TRANSCODE_POLL_INTERVALS_SEC = (60, 45, 30)
+TRANSCODE_POLL_INTERVALS_SEC = (60, 60, 60)
 DEFAULT_TRANSCODE_TIMEOUT_MIN = 15
-DEFAULT_TASK_LIST_PAGE_SIZE = 50
-BULK_TASK_LIST_MAX_PAGES = 3
+DEFAULT_TASK_LIST_PAGE_SIZE = 10
+BULK_TASK_LIST_MAX_PAGES = 5
 TASK_LIST_LOOKBACK_SEC = 600
 # 阶段 1 创建任务失败后，末尾再统一重试一轮
 PHASE1_CREATE_RETRY_PASSES = 1
@@ -87,7 +98,7 @@ def _notify_target_status(opts: BatchDownloadOptions, label: str | None, status:
 
 
 def _transcode_poll_interval_sec(poll_round: int, *, with_jitter: bool = False) -> float:
-    """转码轮询间隔：第 1 次 60s，第 2 次 45s，第 3 次及以后 30s。启用 with_jitter 时叠加拟人动态抖动。"""
+    """转码轮询间隔约 60 秒。启用 with_jitter 时叠加小幅抖动。"""
     if poll_round < 0:
         base = TRANSCODE_POLL_INTERVALS_SEC[0]
     else:
@@ -95,7 +106,7 @@ def _transcode_poll_interval_sec(poll_round: int, *, with_jitter: bool = False) 
         base = TRANSCODE_POLL_INTERVALS_SEC[idx]
     if with_jitter:
         jitter = random.uniform(-3.5, 4.5)
-        return max(15.0, round(base + jitter, 1))
+        return max(55.0, round(base + jitter, 1))
     return float(base)
 
 
@@ -110,7 +121,7 @@ def _calculate_adaptive_poll_interval(
     if not overview_data:
         base = _transcode_poll_interval_sec(poll_round, with_jitter=False)
         jitter = random.uniform(-3.0, 4.0)
-        return max(15.0, round(base + jitter, 1)), "默认轮询"
+        return max(55.0, round(base + jitter, 1)), "默认轮询"
 
     pending_count = int(overview_data.get("pending_count") or 0)
     compressing_count = int(overview_data.get("compressing_count") or 0)
@@ -127,22 +138,27 @@ def _calculate_adaptive_poll_interval(
 
     # 场景 2: 临近完成（排队很少，处于加密或压缩打包阶段）
     if compressing_count > 0 or encrypting_count > 0:
-        base = 30.0
+        base = 60.0
         jitter = random.uniform(-4.0, 5.0)
-        interval = max(18.0, round(base + jitter, 1))
+        interval = max(55.0, round(base + jitter, 1))
         return interval, "压缩打包中"
 
-    # 场景 3: 少量排队（1~10 部）
+    # 场景 3: 少量排队（1~10 部）— 若服务端明确给出 auto_refresh_seconds（通常为 120s），优先遵从
     if pending_count > 0:
+        if "auto_refresh_seconds" in overview_data and auto_refresh_sec >= 90:
+            base = float(min(150, auto_refresh_sec))
+            jitter = random.uniform(-6.0, 8.0)
+            interval = max(60.0, round(base + jitter, 1))
+            return interval, f"排队中({pending_count}部)"
         base = 60.0
         jitter = random.uniform(-5.0, 6.0)
-        interval = max(35.0, round(base + jitter, 1))
+        interval = max(55.0, round(base + jitter, 1))
         return interval, f"排队中({pending_count}部)"
 
     # 场景 4: 默认/常规
-    base = 45.0
+    base = 60.0
     jitter = random.uniform(-4.0, 5.0)
-    interval = max(20.0, round(base + jitter, 1))
+    interval = max(55.0, round(base + jitter, 1))
     return interval, "正常转码中"
 
 
@@ -293,7 +309,7 @@ class BatchDownloadOptions:
     min_speed_kbps: int = DEFAULT_MIN_SPEED_KBPS
     from_ep: int = DEFAULT_FROM_EP
     to_ep: int = DEFAULT_TO_EP
-    headless: bool = True
+    headless: bool = field(default_factory=default_headless)
     cancel_check: Callable[[], bool] | None = None
     auto_unzip_and_delete: bool = True
     auto_transcribe: bool = False
@@ -535,6 +551,16 @@ def _resolve_episode_range(
     return {"from": from_ep, "to": to_ep, "bookId": book_id, "name": name}
 
 
+def _classify_phase1_failure(exc: BaseException) -> tuple[str, str]:
+    """对阶段 1 创建任务的异常做结构化分类，返回 (kind, message)。"""
+    if isinstance(exc, ChangduApiError):
+        return exc.kind, str(exc)
+    msg = str(exc)
+    code = getattr(exc, "code", None)
+    kind = classify_changdu_error(code=code, message=msg, text=msg)
+    return kind, msg
+
+
 def _create_single_download_job(
     client: SeriesListClient,
     item: dict[str, Any],
@@ -574,8 +600,22 @@ def _create_single_download_job(
 
     created = client.batch_download_in_range(book_id, name, from_ep, to_ep)
     if created.get("code") != 0:
-        raise RuntimeError(
-            f"创建失败: {created.get('message') or json.dumps(created, ensure_ascii=False)}"
+        err_msg = str(created.get("message") or json.dumps(created, ensure_ascii=False))
+        kind = classify_changdu_error(code=created.get("code"), message=err_msg)
+        if kind == RATE_LIMIT:
+            rem = rate_guard.trip_cooldown(reason=err_msg or "请求过快")
+            raise ChangduApiError(
+                f"创建失败: {err_msg}",
+                kind=RATE_LIMIT,
+                code=created.get("code"),
+                cooldown_sec=rem,
+            )
+        if kind == AUTH_EXPIRED:
+            rate_guard.mark_auth_invalid(err_msg or "登录态失效")
+        raise ChangduApiError(
+            f"创建失败: {err_msg}",
+            kind=kind,
+            code=created.get("code"),
         )
 
     task_id = str(created["task_id"])
@@ -602,90 +642,131 @@ def phase1_create_tasks(
     jobs: list[dict[str, Any]] = []
     summary = {"created": 0, "skip": 0, "fail": 0}
     failed: list[tuple[int, dict[str, Any], str]] = []
+    halt_reason: str | None = None
 
     logger.both("\n========== 阶段 1/2: 批量创建下载任务 ==========\n")
 
-    for i, item in enumerate(targets):
-        if opts.cancel_check and opts.cancel_check():
-            raise RuntimeError("任务已取消")
-
-        key = _target_key(item, i, ep_defaults)
-
-        if opts.skip_done and key in done_set:
-            name = item.get("name") or item.get("bookName") or key
-            logger.say(f"[{i + 1}/{len(targets)}] ⏩ 跳过（已下载）: {name}", f"[{i + 1}/{len(targets)}] ⏩ 跳过（已下载）: {key}")
-            summary["skip"] += 1
-            continue
-
-        try:
-            jobs.append(
-                _create_single_download_job(
-                    client, item, i, len(targets), ep_defaults, key, logger
-                )
-            )
-            summary["created"] += 1
-        except Exception as exc:
-            msg = str(exc)
-            logger.both(f"   ❌ {msg}")
-            _append_log({"phase": 1, "key": key, "status": "fail", "error": msg, "item": item})
-            summary["fail"] += 1
-            failed.append((i, item, key))
-            if opts.stop_on_error:
-                raise
-
-        if i < len(targets) - 1 and opts.delay_sec > 0:
-            _human_delay(opts.delay_sec, opts.cancel_check)
-
-    for pass_no in range(1, PHASE1_CREATE_RETRY_PASSES + 1):
-        if not failed:
-            break
-        if opts.cancel_check and opts.cancel_check():
-            raise RuntimeError("任务已取消")
-
-        logger.both(
-            f"\n--- 重试创建失败剧目（第 {pass_no} 轮，共 {len(failed)} 个）---\n"
-        )
-        still_failed: list[tuple[int, dict[str, Any], str]] = []
-        for retry_i, (i, item, key) in enumerate(failed):
+    rate_guard.set_phase1_active(True)
+    try:
+        for i, item in enumerate(targets):
             if opts.cancel_check and opts.cancel_check():
                 raise RuntimeError("任务已取消")
+
+            key = _target_key(item, i, ep_defaults)
+
+            if opts.skip_done and key in done_set:
+                name = item.get("name") or item.get("bookName") or key
+                logger.say(f"[{i + 1}/{len(targets)}] ⏩ 跳过（已下载）: {name}", f"[{i + 1}/{len(targets)}] ⏩ 跳过（已下载）: {key}")
+                summary["skip"] += 1
+                continue
+
             try:
+                rate_guard.ensure_ready()
                 jobs.append(
                     _create_single_download_job(
-                        client,
-                        item,
-                        i,
-                        len(targets),
-                        ep_defaults,
-                        key,
-                        logger,
-                        retry_label="[重试] ",
+                        client, item, i, len(targets), ep_defaults, key, logger
                     )
                 )
                 summary["created"] += 1
-                summary["fail"] -= 1
-                logger.both("   ✅ 重试创建成功")
             except Exception as exc:
-                msg = str(exc)
-                logger.both(f"   ❌ 重试仍失败: {msg}")
-                _append_log(
-                    {
-                        "phase": 1,
-                        "key": key,
-                        "status": "fail_retry",
-                        "error": msg,
-                        "item": item,
-                        "retry_pass": pass_no,
-                    }
-                )
-                still_failed.append((i, item, key))
+                kind, msg = _classify_phase1_failure(exc)
+                _append_log({"phase": 1, "key": key, "status": "fail", "error": msg, "kind": kind, "item": item})
+
+                if kind == DUPLICATE_TASK:
+                    logger.both(f"   ⏩ 相同任务已在平台队列中，跳过重复提交: {msg}")
+                    summary["skip"] += 1
+                    continue
+
+                logger.both(f"   ❌ {msg}")
+                summary["fail"] += 1
+
+                if kind == AUTH_EXPIRED:
+                    rate_guard.mark_auth_invalid(msg)
+                    raise
+
+                if kind in (RATE_LIMIT, DAILY_LIMIT, QUEUE_FULL):
+                    if kind == RATE_LIMIT:
+                        rate_guard.trip_cooldown(reason=msg)
+                        halt_reason = "触发平台限流（请求过快），已立即暂停提交后续任务，进入保护冷却"
+                    elif kind == DAILY_LIMIT:
+                        halt_reason = "今日下载已达平台上限，停止创建后续任务（保留已提交任务继续下载）"
+                    else:
+                        halt_reason = "平台下载排队已满或并行任务超限，停止继续提交（保留已提交任务继续下载）"
+                    logger.both(f"   ⚠ {halt_reason}")
+                    if opts.stop_on_error:
+                        raise
+                    break
+
+                failed.append((i, item, key))
                 if opts.stop_on_error:
                     raise
 
-            if retry_i < len(failed) - 1 and opts.delay_sec > 0:
+            if i < len(targets) - 1 and opts.delay_sec > 0:
                 _human_delay(opts.delay_sec, opts.cancel_check)
 
-        failed = still_failed
+        if halt_reason is None:
+            for pass_no in range(1, PHASE1_CREATE_RETRY_PASSES + 1):
+                if not failed:
+                    break
+                if opts.cancel_check and opts.cancel_check():
+                    raise RuntimeError("任务已取消")
+
+                logger.both(
+                    f"\n--- 重试创建失败剧目（第 {pass_no} 轮，共 {len(failed)} 个）---\n"
+                )
+                still_failed: list[tuple[int, dict[str, Any], str]] = []
+                for retry_i, (i, item, key) in enumerate(failed):
+                    if opts.cancel_check and opts.cancel_check():
+                        raise RuntimeError("任务已取消")
+                    try:
+                        rate_guard.ensure_ready()
+                        jobs.append(
+                            _create_single_download_job(
+                                client,
+                                item,
+                                i,
+                                len(targets),
+                                ep_defaults,
+                                key,
+                                logger,
+                                retry_label="[重试] ",
+                            )
+                        )
+                        summary["created"] += 1
+                        summary["fail"] -= 1
+                        logger.both("   ✅ 重试创建成功")
+                    except Exception as exc:
+                        kind, msg = _classify_phase1_failure(exc)
+                        logger.both(f"   ❌ 重试仍失败: {msg}")
+                        _append_log(
+                            {
+                                "phase": 1,
+                                "key": key,
+                                "status": "fail_retry",
+                                "error": msg,
+                                "kind": kind,
+                                "item": item,
+                                "retry_pass": pass_no,
+                            }
+                        )
+                        if kind == AUTH_EXPIRED:
+                            rate_guard.mark_auth_invalid(msg)
+                            raise
+                        if kind in (RATE_LIMIT, DAILY_LIMIT, QUEUE_FULL):
+                            if kind == RATE_LIMIT:
+                                rate_guard.trip_cooldown(reason=msg)
+                            logger.both("   ⚠ 重试阶段触发平台限制，停止剩余重试")
+                            break
+                        still_failed.append((i, item, key))
+                        if opts.stop_on_error:
+                            raise
+
+                    if retry_i < len(failed) - 1 and opts.delay_sec > 0:
+                        _human_delay(max(opts.delay_sec, 6.0), opts.cancel_check)
+
+                failed = still_failed
+    finally:
+        rate_guard.set_phase1_active(False)
 
     _save_pending(jobs)
     logger.both(
@@ -854,6 +935,16 @@ def phase2_download_files(
                         overview_resp = client.fetch_download_task_overview()
                         if overview_resp.get("code") == 0:
                             latest_overview = overview_resp.get("data") or {}
+                    except ChangduApiError as exc:
+                        if exc.is_auth_error:
+                            raise
+                        if exc.is_rate_limit:
+                            wait_sec = max(exc.cooldown_sec, 60.0)
+                            logger.both(f"   ⚠ 转码探测触发限流，冷却 {int(wait_sec)}s 后继续…")
+                            _interruptible_sleep(wait_sec, opts.cancel_check)
+                            continue
+                        logger.dev_only(f"   ⚠ 获取任务概览失败: {exc}")
+                        latest_overview = None
                     except Exception as exc:
                         logger.dev_only(f"   ⚠ 获取任务概览失败: {exc}")
                         latest_overview = None
@@ -862,7 +953,6 @@ def phase2_download_files(
                         curr_today_completed = int(latest_overview.get("today_completed_count") or 0)
                         curr_processing_count = int(latest_overview.get("processing_count") or 0)
                         pending_count = int(latest_overview.get("pending_count") or 0)
-                        compressing_count = int(latest_overview.get("compressing_count") or 0)
 
                         if last_today_completed is None:
                             # 首轮启动，必须拉取一次初始明细
@@ -876,9 +966,6 @@ def phase2_download_files(
                             should_fetch_details = True
                         elif now - last_detail_fetch_time >= 150.0:
                             # 达到 150 秒心跳兜底
-                            should_fetch_details = True
-                        elif pending_count == 0 and compressing_count > 0 and (now - last_detail_fetch_time >= 35.0):
-                            # 排队已清空且正在打包压缩，加快拉取频率
                             should_fetch_details = True
 
                         last_today_completed = curr_today_completed
@@ -900,6 +987,15 @@ def phase2_download_files(
                                 max_bulk_pages=BULK_TASK_LIST_MAX_PAGES,
                             )
                             last_detail_fetch_time = time.time()
+                        except ChangduApiError as exc:
+                            if exc.is_auth_error:
+                                raise
+                            if exc.is_rate_limit:
+                                wait_sec = max(exc.cooldown_sec, 60.0)
+                                logger.both(f"   ⚠ 查询任务明细触发限流，冷却 {int(wait_sec)}s 后继续…")
+                                _interruptible_sleep(wait_sec, opts.cancel_check)
+                                continue
+                            logger.dev_only(f"   ⚠ 批量查询转码状态失败: {exc}")
                         except Exception as exc:
                             logger.dev_only(f"   ⚠ 批量查询转码状态失败: {exc}")
                     else:
@@ -1229,25 +1325,31 @@ def run_batch_download(
     ep_defaults = {"from": opts.from_ep, "to": opts.to_ep}
     done_set = _load_done_set() if opts.skip_done else set()
 
-    with SeriesListClient(headless=opts.headless) as client:
-        logger.both("初始化客户端...")
-        logger.say(
-            f"应用: {client.app_info['app_name']}",
-            f"应用: {client.app_info['app_name']} | distributor={client.app_info['distributor_id']}",
-        )
-        logger.dev_only(f"默认集数: {ep_defaults['from']}-{ep_defaults['to']}")
+    # 若手机试看预览浏览器正在运行，先关闭以防止同一账号多无头浏览器并发访问常读
+    rate_guard.stop_active_previews()
+    rate_guard.set_download_active(True)
+    try:
+        with SeriesListClient(headless=opts.headless) as client:
+            logger.both("初始化客户端...")
+            logger.say(
+                f"应用: {client.app_info['app_name']}",
+                f"应用: {client.app_info['app_name']} | distributor={client.app_info['distributor_id']}",
+            )
+            logger.dev_only(f"默认集数: {ep_defaults['from']}-{ep_defaults['to']}")
 
-        if opts.download_only:
-            jobs = _load_pending()
-            logger.both(f"\n从缓存加载 {len(jobs)} 个待下载任务")
-        else:
-            normalized = normalize_targets(targets, ep_defaults)
-            logger.both(f"共 {len(normalized)} 个下载目标")
-            jobs = phase1_create_tasks(client, normalized, opts, ep_defaults, done_set, logger)
+            if opts.download_only:
+                jobs = _load_pending()
+                logger.both(f"\n从缓存加载 {len(jobs)} 个待下载任务")
+            else:
+                normalized = normalize_targets(targets, ep_defaults)
+                logger.both(f"共 {len(normalized)} 个下载目标")
+                jobs = phase1_create_tasks(client, normalized, opts, ep_defaults, done_set, logger)
 
-        summary2: dict[str, Any] = {"success": 0, "skip": 0, "fail": 0, "downloaded_folders": []}
-        if not opts.create_only:
-            summary2 = phase2_download_files(client, jobs, opts, done_set, logger)
+            summary2: dict[str, Any] = {"success": 0, "skip": 0, "fail": 0, "downloaded_folders": []}
+            if not opts.create_only:
+                summary2 = phase2_download_files(client, jobs, opts, done_set, logger)
+    finally:
+        rate_guard.set_download_active(False)
 
     logger.both("\n" + "=" * 50)
     logger.both("批量创建完成（未下载）" if opts.create_only else "批量下载完成")

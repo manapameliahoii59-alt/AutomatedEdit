@@ -188,3 +188,26 @@ def test_mobile_password_login_allows_one_pc_and_one_mobile_and_kicks_old_mobile
         u = db.get(User, 1)
         assert u.token_version == 1
         assert u.mobile_token_version == 3
+
+
+def test_resolve_public_origin_replaces_loopback_with_lan_ip(monkeypatch):
+    from types import SimpleNamespace
+    from app.routers import remote as remote_router
+
+    monkeypatch.setattr(remote_router.settings, "public_base_url", "")
+    monkeypatch.setattr(remote_router, "_detect_lan_ipv4", lambda: "192.168.31.32")
+
+    req_local = SimpleNamespace(base_url="http://127.0.0.1:8000/")
+    assert remote_router._resolve_public_origin(req_local) == "http://192.168.31.32:8000"
+
+    req_domain = SimpleNamespace(base_url="https://api.example.com/")
+    assert remote_router._resolve_public_origin(req_domain) == "https://api.example.com"
+
+
+def test_score_lan_ipv4_prefers_real_lan_over_virtual_and_tun():
+    from app.routers.remote import _score_lan_ipv4
+
+    assert _score_lan_ipv4("127.0.0.1") is None
+    assert _score_lan_ipv4("198.18.0.1") is None
+    assert _score_lan_ipv4("192.168.31.32") > _score_lan_ipv4("172.26.224.1")
+    assert _score_lan_ipv4("192.168.31.32") > _score_lan_ipv4("192.168.56.1")

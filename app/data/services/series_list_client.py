@@ -19,11 +19,20 @@ from app.data.services.changdu_browser import (
     apply_device_cookies,
     browser_context_kwargs,
     cleanup_stale_artifacts,
+    default_headless,
     format_cookie_header,
     save_device_cookies,
     zip_download_headers,
 )
 from app.data.services.changdu_paths import AUTH_FILE, DEFAULT_DOWNLOAD_DIR
+from app.data.services.changdu_rate_guard import (
+    AUTH_EXPIRED,
+    QUERY_MIN_INTERVAL_SEC,
+    RATE_LIMIT,
+    ChangduApiError,
+    classify_changdu_error,
+    rate_guard,
+)
 
 # 实测确认（2026-11-03，带真实登录态）：
 #   series/list/v1  仍可用，返回 {code, data:{data:[...], total}}，条目含 book_id/episode_amount
@@ -68,11 +77,11 @@ class SeriesListClient:
         *,
         auth_file: Path | str | None = None,
         app_type: int = 21,
-        headless: bool = True,
+        headless: bool | None = None,
     ):
         self.auth_file = Path(auth_file or AUTH_FILE)
         self.app_type = app_type
-        self.headless = headless
+        self.headless = default_headless() if headless is None else headless
         self._playwright = None
         self.browser: Browser | None = None
         self.context: BrowserContext | None = None
@@ -108,6 +117,7 @@ class SeriesListClient:
                 "headless": self.headless,
                 "args": list(LAUNCH_ARGS),
             }
+            chrome_version = None
             try:
                 # 回收历史版本遗留在 %TEMP% 的 Playwright 下载残留（只清 7 天前的）
                 cleanup_stale_artifacts()
@@ -116,10 +126,14 @@ class SeriesListClient:
                     channel="chrome",
                     **launch_kwargs,
                 )
+                chrome_version = getattr(self.browser, "version", None)
             except Exception:
                 self.browser = self._playwright.chromium.launch(**launch_kwargs)
             self.context = self.browser.new_context(
-                **browser_context_kwargs(storage_state=str(self.auth_file))
+                **browser_context_kwargs(
+                    storage_state=str(self.auth_file),
+                    chrome_version=chrome_version,
+                )
             )
             # 复用上次的设备标识，避免每次运行都被识别成新设备
             apply_device_cookies(self.context)
@@ -257,6 +271,7 @@ class SeriesListClient:
     def _resolve_app_info(self) -> dict[str, Any]:
         self._assert_playwright_thread()
         assert self.page and self.ad_user_id
+        rate_guard.acquire_slot("query", QUERY_MIN_INTERVAL_SEC)
         pkg_json = self.page.evaluate(
             """async (uid) => {
                 const res = await fetch('/novelsale/distributor/get_available_packages/v2/?', {
@@ -268,7 +283,6 @@ class SeriesListClient:
                         distributorid: '0',
                         aduserid: uid,
                         'agw-js-conv': 'str',
-                        'x-secsdk-csrf-token': 'DOWNGRADE',
                     },
                 });
                 return res.json();
@@ -314,6 +328,7 @@ class SeriesListClient:
         ctx = self._request_context()
         referer = referer or "https://www.changdupingtai.com/sale/download-center"
         assert self.page
+        rate_guard.acquire_slot("query", QUERY_MIN_INTERVAL_SEC)
 
         result = self.page.evaluate(
             """async ({ apiPath, params, app, adUserId, rootAdUserId, platform, referer, contentApi }) => {
@@ -324,30 +339,22 @@ class SeriesListClient:
                     apptype: String(app.app_type),
                     distributorid: String(app.distributor_id),
                     'agw-js-conv': 'str',
-                    'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-                    'sec-ch-ua-mobile': '?0',
-                    'sec-ch-ua-platform': '"Windows"',
-                    'sec-fetch-dest': 'empty',
-                    'sec-fetch-mode': 'cors',
-                    'sec-fetch-site': 'same-origin',
                 };
                 if (adUserId) {
                     headers.aduserid = adUserId;
                 }
-                if (!contentApi) {
-                    headers['x-secsdk-csrf-token'] = 'DOWNGRADE';
-                }
                 if (platform && rootAdUserId) {
                     headers.rootaduserid = rootAdUserId;
                 }
-                if (referer && !contentApi) {
-                    headers.referer = referer;
-                }
-                const res = await fetch(`${apiPath}?${qs}`, {
+                const fetchOpts = {
                     method: 'GET',
                     credentials: 'include',
                     headers,
-                });
+                };
+                if (referer && !contentApi) {
+                    fetchOpts.referrer = referer;
+                }
+                const res = await fetch(`${apiPath}?${qs}`, fetchOpts);
                 const text = await res.text();
                 let json = null;
                 let parseError = null;
@@ -379,6 +386,7 @@ class SeriesListClient:
             else "https://www.changdupingtai.com/sale/short-play/list"
         )
         assert self.page
+        rate_guard.acquire_slot("create", 2.0)
 
         result = self.page.evaluate(
             """async ({ apiPath, bodyStr, app, adUserId, rootAdUserId, referer }) => {
@@ -389,14 +397,6 @@ class SeriesListClient:
                     apptype: String(app.app_type),
                     distributorid: String(app.distributor_id),
                     'agw-js-conv': 'str',
-                    'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-                    'sec-ch-ua-mobile': '?0',
-                    'sec-ch-ua-platform': '"Windows"',
-                    'sec-fetch-dest': 'empty',
-                    'sec-fetch-mode': 'cors',
-                    'sec-fetch-site': 'same-origin',
-                    'x-secsdk-csrf-token': 'DOWNGRADE',
-                    referer,
                 };
                 if (adUserId) {
                     headers.aduserid = adUserId;
@@ -408,6 +408,7 @@ class SeriesListClient:
                     method: 'POST',
                     credentials: 'include',
                     headers,
+                    referrer: referer,
                     body: bodyStr,
                 });
                 const text = await res.text();
@@ -441,11 +442,45 @@ class SeriesListClient:
         return f"HTTP {status} {api_path}: {detail}{login_hint}"
 
     def _parse_api_result(self, api_path: str, result: dict[str, Any]) -> dict[str, Any]:
-        if result.get("parseError"):
-            raise RuntimeError(self._format_api_error(api_path, result))
-        if result.get("status") != 200:
-            raise RuntimeError(self._format_api_error(api_path, result))
-        return result["json"]
+        status = result.get("status")
+        body_text = result.get("text") or ""
+        parse_err = result.get("parseError")
+        json_data = result.get("json")
+
+        if parse_err or status != 200:
+            err_msg = self._format_api_error(api_path, result)
+            kind = classify_changdu_error(
+                status=status if isinstance(status, int) else None,
+                message=str(parse_err or ""),
+                text=body_text,
+            )
+            if kind == RATE_LIMIT:
+                rem = rate_guard.trip_cooldown(reason="接口返回限流")
+                raise ChangduApiError(
+                    err_msg, kind=RATE_LIMIT, status=status, api_path=api_path, cooldown_sec=rem
+                )
+            if kind == AUTH_EXPIRED:
+                rate_guard.mark_auth_invalid("常读登录态失效或响应异常")
+                raise ChangduApiError(err_msg, kind=AUTH_EXPIRED, status=status, api_path=api_path)
+            raise ChangduApiError(err_msg, kind=kind, status=status, api_path=api_path)
+
+        if isinstance(json_data, dict) and json_data.get("code") not in (0, None):
+            code = json_data.get("code")
+            msg = str(json_data.get("message") or "")
+            kind = classify_changdu_error(code=code, message=msg, status=status, text=body_text)
+            if kind == RATE_LIMIT:
+                rem = rate_guard.trip_cooldown(reason=msg or "请求过快")
+                raise ChangduApiError(
+                    msg or f"请求过快 (code={code})",
+                    kind=RATE_LIMIT,
+                    code=code,
+                    status=status,
+                    api_path=api_path,
+                    cooldown_sec=rem,
+                )
+            if kind == AUTH_EXPIRED:
+                rate_guard.mark_auth_invalid(msg or "登录已失效")
+        return json_data
 
     def fetch_list(self, query: dict[str, Any] | None = None) -> dict[str, Any]:
         defaults = {
@@ -572,7 +607,7 @@ class SeriesListClient:
     def find_download_task(self, download_id: str, options: dict[str, Any] | None = None) -> dict[str, Any] | None:
         opts = dict(options or {})
         page_size = int(opts.pop("page_size", 10))
-        max_pages = int(opts.pop("maxPages", 50))
+        max_pages = int(opts.pop("maxPages", 15))
         time_range = self._resolve_task_list_time_range(opts)
 
         for page in range(max_pages):
@@ -596,8 +631,8 @@ class SeriesListClient:
         *,
         start_time: str | None = None,
         end_time: str | None = None,
-        page_size: int = 50,
-        max_bulk_pages: int = 3,
+        page_size: int = 10,
+        max_bulk_pages: int = 5,
         **opts: Any,
     ) -> dict[str, dict[str, Any]]:
         """批量查询转码任务：先拉列表前若干页，未命中再逐个兜底查询。"""
@@ -951,6 +986,7 @@ class SeriesListClient:
         name: str,
         *,
         cached_drama: dict[str, Any] | None = None,
+        allow_ui_fallback: bool = True,
     ) -> dict[str, Any]:
         """按剧名搜索并返回最佳匹配；失败时抛出带原因的 RuntimeError。若已传入 cached_drama 则直接返回。"""
         if cached_drama and (cached_drama.get("book_id") or cached_drama.get("bookId")):
@@ -968,14 +1004,6 @@ class SeriesListClient:
             inner = search.get("data") or {}
             rows = inner.get("data") or []
             total = int(inner.get("total") or 0)
-            if not rows:
-                try:
-                    search = self._search_by_name_via_ui_trigger(keyword)
-                    inner = search.get("data") or {}
-                    rows = inner.get("data") or []
-                    total = int(inner.get("total") or 0)
-                except RuntimeError:
-                    pass
             if total > 0 and not rows:
                 restricted = True
             for row in rows:
@@ -983,8 +1011,11 @@ class SeriesListClient:
                 if book_id and book_id not in seen_ids:
                     seen_ids.add(book_id)
                     candidates.append(row)
+            if candidates:
+                break
 
-        if not candidates:
+        # 仅在全部 API 关键词均未命中且非权限受限时，最多做 1 次页面搜索框兜底，避免连续整页刷新
+        if not candidates and allow_ui_fallback and not restricted:
             try:
                 search = self._search_by_name_via_ui_trigger(name)
                 inner = search.get("data") or {}

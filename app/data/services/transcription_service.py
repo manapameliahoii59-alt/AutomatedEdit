@@ -265,6 +265,50 @@ class TranscriptionService:
             )
 
     @classmethod
+    def transcribe_audio(cls, audio_path: str) -> list[dict]:
+        """逐字识别单个音频文件，返回 [{'text','start','end'}]（秒，相对文件起点）。
+
+        供片尾异常检测这类轻量场景使用：不写工程文件，也不走整剧识别流程，
+        因此不受 clip_max_transcribe_episodes 限制。
+        """
+        if not os.path.isfile(audio_path):
+            raise FileNotFoundError(audio_path)
+        with cls._lock:
+            cls.init_model()
+            res = cls._model.generate(
+                input=audio_path,
+                cache={},
+                language="zh",
+                use_itn=True,
+                batch_size_s=60,
+                merge_vad=True,
+                merge_length_s=15,
+                output_timestamp=True,
+            )
+        if not res:
+            return []
+        data = res[0]
+        words = data.get("words", [])
+        timestamps = data.get("timestamp", [])
+        if not words or not timestamps:
+            return []
+        from funasr.utils.postprocess_utils import rich_transcription_postprocess
+
+        items: list[dict] = []
+        for w, ts in zip(words, timestamps):
+            text = rich_transcription_postprocess(str(w)).strip()
+            if not text:
+                continue
+            items.append(
+                {
+                    "text": text,
+                    "start": round(ts[0] / 1000.0, 3),
+                    "end": round(ts[1] / 1000.0, 3),
+                }
+            )
+        return items
+
+    @classmethod
     def transcribe(
         cls,
         project: DramaProject,

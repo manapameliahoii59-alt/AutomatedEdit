@@ -16,14 +16,15 @@ class TestSettingInterface:
         assert settings_view.scrollWidget is not None
         assert settings_view.personalGroup is not None
         assert settings_view.inviteGroup is not None
+        assert settings_view.inviteGroup.isHidden()
         assert settings_view.my_invite_card is not None
         assert settings_view.invite_code_label is not None
         assert settings_view.invite_code_label.isHidden()
         assert settings_view.bind_invite_card is not None
         assert settings_view.aboutGroup is not None
 
-    def test_invite_info_loaded_enhancement(self, settings_view):
-        """Test invite info loaded renders code inline without validity text"""
+    def test_invite_info_loaded_stays_hidden(self, settings_view):
+        """邀请码入口暂时隐藏，服务端数据返回后也不展示。"""
         data = {
             "is_enabled": True,
             "invite_code": "VIP888",
@@ -33,14 +34,9 @@ class TestSettingInterface:
             "reward_valid_days": 30,
         }
         settings_view._SettingInterface__on_invite_info_loaded(data)
-        assert settings_view.invite_code_label.text() == "VIP888"
-        assert not settings_view.invite_code_label.isHidden()
-        assert settings_view.my_invite_card.titleLabel.text() == "邀请码"
-        my_content = settings_view.my_invite_card.contentLabel.text()
-        assert "VIP888" not in my_content
-        assert "有效期" not in my_content
-        bind_content = settings_view.bind_invite_card.contentLabel.text()
-        assert "有效期" not in bind_content
+        assert settings_view.inviteGroup.isHidden()
+        assert settings_view.invite_code_label.text() == ""
+        assert settings_view.invite_code_label.isHidden()
 
     def test_quota_info_loaded_enhancement(self, settings_view):
         """Test quota info loaded does not show validity days or temporary quota text"""
@@ -55,8 +51,8 @@ class TestSettingInterface:
         quota_content = settings_view.clip_quota_card.contentLabel.text()
         assert "有效期" not in quota_content
         assert "临时" not in quota_content
-        assert "基础额度 10 部" in quota_content
-        assert "邀请奖励额度 5 部" in quota_content
+        assert "邀请" not in quota_content
+        assert "今日已剪辑 2 部 / 每日上限 15 部（今日剩余 13 部）" in quota_content
 
     def test_logout_signal(self, settings_view, qtbot, mocker):
         """Test logout button triggers signal"""

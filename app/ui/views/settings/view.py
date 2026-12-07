@@ -23,6 +23,9 @@ from app.ui.components.icon import MyIcon
 
 from app.ui.views.settings.view_model import SettingsViewModel
 
+# 邀请码入口暂时隐藏。恢复时改为 True。
+SHOW_INVITE_SECTION = False
+
 class SettingInterface(ScrollArea):
     logout = Signal()
 
@@ -160,9 +163,13 @@ class SettingInterface(ScrollArea):
             self.aboutGroup,
         )
 
+        if not SHOW_INVITE_SECTION:
+            self.inviteGroup.hide()
+
         self.__init_widget()
         StyleSheet.SETTINGS.apply(self)
-        self.vm.load_invite_info()
+        if SHOW_INVITE_SECTION:
+            self.vm.load_invite_info()
         self.vm.load_quota_info()
 
     def __init_widget(self):
@@ -193,7 +200,8 @@ class SettingInterface(ScrollArea):
         self.expandLayout.setContentsMargins(60, 0, 60, 0)
         self.expandLayout.addWidget(self.personalGroup)
         self.expandLayout.addWidget(self.quotaGroup)
-        self.expandLayout.addWidget(self.inviteGroup)
+        if SHOW_INVITE_SECTION:
+            self.expandLayout.addWidget(self.inviteGroup)
         self.expandLayout.addWidget(self.changduGroup)
         self.expandLayout.addWidget(self.aboutGroup)
 
@@ -271,7 +279,8 @@ class SettingInterface(ScrollArea):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.vm.load_invite_info()
+        if SHOW_INVITE_SECTION:
+            self.vm.load_invite_info()
         self.vm.load_quota_info()
 
     def __on_refresh_quota_clicked(self):
@@ -294,11 +303,14 @@ class SettingInterface(ScrollArea):
         else:
             rem = max(0, clip_limit - clip_count)
             clip_content = f"今日已剪辑 {clip_count} 部 / 每日上限 {clip_limit} 部（今日剩余 {rem} 部）"
-            if invite_bonus > 0:
+            if SHOW_INVITE_SECTION and invite_bonus > 0:
                 clip_content += f"\n包含基础额度 {base_clip_limit} 部 + 邀请奖励额度 {invite_bonus} 部"
         self.clip_quota_card.setContent(clip_content)
 
     def __on_invite_info_loaded(self, data: dict):
+        if not SHOW_INVITE_SECTION:
+            self.inviteGroup.hide()
+            return
         if not data:
             return
         is_enabled = data.get("is_enabled", True)
