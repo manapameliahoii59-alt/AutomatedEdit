@@ -273,18 +273,20 @@ def test_user_edit_enabled_tabs(admin_client):
     assert resp.status_code == 200
     assert "应用导航页面展示 (Tab 权限)" in resp.text
     assert 'id="tab_clip_edit"' in resp.text
-    assert 'id="tab_batch_edit"' in resp.text
+    assert 'id="tab_content_audit"' in resp.text
+    # 批量打码 Tab 已移除，不再出现在权限配置中
+    assert 'id="tab_batch_edit"' not in resp.text
     assert 'name="tab_clip_edit" value="y" checked' in resp.text
-    assert 'name="tab_batch_edit" value="y" checked' not in resp.text
+    assert 'name="tab_content_audit" value="y" checked' not in resp.text
 
-    # 仅开启 batch_edit
+    # 仅开启 content_audit
     save_resp = admin_client.post(
         "/admin/user/edit/1",
         data={
             "username": "a@b.com",
             "role": "user",
             "tabs_submitted": "1",
-            "tab_batch_edit": "y",
+            "tab_content_audit": "y",
             "save": "Save",
         },
         follow_redirects=False,
@@ -293,7 +295,7 @@ def test_user_edit_enabled_tabs(admin_client):
 
     check_resp = admin_client.get("/admin/user/edit/1")
     assert check_resp.status_code == 200
-    assert 'name="tab_batch_edit" value="y" checked' in check_resp.text
+    assert 'name="tab_content_audit" value="y" checked' in check_resp.text
     assert 'name="tab_clip_edit" value="y" checked' not in check_resp.text
     assert (
         'id="download_enabled" type="checkbox" role="switch" '
@@ -309,7 +311,7 @@ def test_user_edit_enabled_tabs(admin_client):
             "tabs_submitted": "1",
             "download_enabled": "y",
             "tab_clip_edit": "y",
-            "tab_batch_edit": "y",
+            "tab_content_audit": "y",
             "save": "Save",
         },
         follow_redirects=False,
@@ -318,7 +320,7 @@ def test_user_edit_enabled_tabs(admin_client):
 
     check_resp2 = admin_client.get("/admin/user/edit/1")
     assert check_resp2.status_code == 200
-    assert 'name="tab_batch_edit" value="y" checked' in check_resp2.text
+    assert 'name="tab_content_audit" value="y" checked' in check_resp2.text
     assert 'name="tab_clip_edit" value="y" checked' in check_resp2.text
     assert (
         'id="download_enabled" type="checkbox" role="switch" '
@@ -931,7 +933,6 @@ def test_user_edit_saves_plan_strategy_v3(admin_client):
     assert (
         '<option value="v1" selected>经典稳定 (v1 / 旧逻辑)</option>' in check_resp3.text
     )
-
 
 
 

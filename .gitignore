@@ -75,6 +75,8 @@ config.json
 .env
 server/.env
 .env.local_plan
+.workbuddy-device.json
+**/.audit_cache/
 tools/ffmpeg/win/*.exe
 tools/outro/*.mp4
 tools/fonts/*.ttf

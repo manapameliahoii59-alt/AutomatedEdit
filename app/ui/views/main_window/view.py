@@ -10,9 +10,8 @@ from app.core.navigation import LazyViewProxy
 from app.data.services.access_control_service import access_control
 from app.data.services.update_service import prompt_update_on_startup
 from app.data.services.usage_service import UsageService
-from app.ui.components.icon import MyIcon
-from app.ui.views.batch_edit.view import BatchEditPage
 from app.ui.views.clip_edit.view import ClipEditPage
+from app.ui.views.content_audit.view import ContentAuditPage
 from app.ui.views.main_window import __name__ as _mw_pkg  # noqa: F401
 from app.ui.components.remote_pair_dialog import RemotePairDialog
 from app.remote.desktop_bridge import DesktopRemoteBridge
@@ -62,7 +61,9 @@ class MainWindow(FluentWindow):
             enabled_tab_keys = [t.strip() for t in raw.split(",") if t.strip()]
 
         # Use LazyViewProxy for lazy loading
-        self.batchEditPage = LazyViewProxy(lambda: BatchEditPage(self), "batchEditPage")
+        self.contentAuditPage = LazyViewProxy(
+            lambda: ContentAuditPage(self), "contentAuditPage"
+        )
         self.clipEditPage = LazyViewProxy(lambda: ClipEditPage(self), "clipEditPage")
         self.videoDownloadPage = LazyViewProxy(lambda: VideoDownloadPage(self), "videoDownloadPage")
         self.settingInterface = SettingInterface(self)
@@ -79,15 +80,16 @@ class MainWindow(FluentWindow):
             self.addSubInterface(self.videoDownloadPage, FIF.DOWNLOAD, '视频下载')
             if first_page is None:
                 first_page = self.videoDownloadPage
+        if "content_audit" in enabled_tab_keys:
+            self.addSubInterface(
+                self.contentAuditPage, FIF.SEARCH, '违规检测'
+            )
+            if first_page is None:
+                first_page = self.contentAuditPage
         if "clip_edit" in enabled_tab_keys:
             self.addSubInterface(self.clipEditPage, FIF.VIDEO, '自动化剪辑')
             if first_page is None:
                 first_page = self.clipEditPage
-        if "batch_edit" in enabled_tab_keys:
-            self.addSubInterface(self.batchEditPage, MyIcon.TOOL, '批量打码')
-            if first_page is None:
-                first_page = self.batchEditPage
-
         self.navigationInterface.addItem(
             routeKey="mobileRemotePair",
             icon=FIF.PHONE,

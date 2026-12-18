@@ -6,6 +6,8 @@ class Settings(BaseSettings):
 
     database_url: str = "mysql+pymysql://root:password@127.0.0.1:3306/automated_edit?charset=utf8mb4"
     jwt_secret: str = "dev-secret-change-in-production"
+    # 凭据加密主密钥（用于派生 WorkBuddy 凭据落库加密密钥；为空时回退 jwt_secret）
+    secret_key: str = ""
     jwt_expire_minutes: int = 60 * 24 * 7
     admin_username: str = "admin"
     admin_password: str = "admin123"

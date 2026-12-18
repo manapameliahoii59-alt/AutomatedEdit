@@ -40,35 +40,38 @@ class TestMainWindow:
         window = MainWindow()
         assert window.clipEditPage is not None
         assert window.videoDownloadPage is not None
-        assert window.batchEditPage is not None
         assert window.settingInterface is not None
+        assert not hasattr(window, "batchEditPage")
 
         added_widgets = [call.args[0] for call in mock_add.call_args_list]
         assert window.videoDownloadPage in added_widgets
         assert window.clipEditPage in added_widgets
-        assert window.batchEditPage not in added_widgets
         assert window.settingInterface in added_widgets
         mock_switch.assert_called_with(window.videoDownloadPage)
 
-    def test_init_with_batch_edit_only(self, mock_lazy_proxy, mock_settings, mocker, qapp):
-        """Test customized tabs: only batch_edit and setting"""
+    def test_batch_edit_tab_is_removed_even_if_permission_set(
+        self, mock_lazy_proxy, mock_settings, mocker, qapp
+    ):
+        """批量打码不再作为独立 Tab：即使旧权限 enabled_tabs 里含 batch_edit 也不显示。"""
         mock_add = mocker.patch.object(MainWindow, 'addSubInterface')
         mock_switch = mocker.patch.object(MainWindow, 'switchTo')
-        qconfig.set(cfg.enabled_tabs, "batch_edit")
+        qconfig.set(cfg.enabled_tabs, "video_download,batch_edit")
         window = MainWindow()
 
         added_widgets = [call.args[0] for call in mock_add.call_args_list]
-        assert window.videoDownloadPage not in added_widgets
+        added_texts = [call.args[2] for call in mock_add.call_args_list]
+        assert window.videoDownloadPage in added_widgets
         assert window.clipEditPage not in added_widgets
-        assert window.batchEditPage in added_widgets
+        assert not hasattr(window, "batchEditPage")
+        assert "批量打码" not in added_texts
         assert window.settingInterface in added_widgets
-        mock_switch.assert_called_with(window.batchEditPage)
+        mock_switch.assert_called_with(window.videoDownloadPage)
 
     def test_handoff_guarded_when_clip_edit_disabled(self, mock_lazy_proxy, mock_settings, mocker, qapp):
         """When clip_edit is disabled, handoff_to_clip_edit does not attempt to load clipEditPage"""
         mocker.patch.object(MainWindow, 'addSubInterface')
         mocker.patch.object(MainWindow, 'switchTo')
-        qconfig.set(cfg.enabled_tabs, "batch_edit")
+        qconfig.set(cfg.enabled_tabs, "video_download")
         window = MainWindow()
         window.clipEditPage.ensure_loaded = MagicMock()
         window.handoff_to_clip_edit(["/path/to/drama"])

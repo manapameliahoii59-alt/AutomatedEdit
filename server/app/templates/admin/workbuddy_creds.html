@@ -1,0 +1,157 @@
+{% extends "admin/base.html" %}
+{% block title %}WorkBuddy 凭据池 · {{ app_name }}{% endblock %}
+{% block body %}
+<style>
+  .wb-container { width: 100%; margin: 0; padding: 0; }
+  .wb-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 20px; }
+  .wb-head h1 { margin: 0 0 8px 0; font-size: 20px; font-weight: 600; color: #303133; display: flex; align-items: center; gap: 10px; }
+  .wb-head p { margin: 0; font-size: 13px; color: #909399; line-height: 1.5; }
+  .notice-banner { padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; font-size: 13px; }
+  .notice-banner.success { background: #f0f9eb; color: #67c23a; border: 1px solid #e1f3d8; }
+  .notice-banner.error { background: #fef0f0; color: #f56c6c; border: 1px solid #fde2e2; }
+  .notice-banner.info { background: #f4f4f5; color: #606266; border: 1px solid #e9e9eb; line-height: 1.7; }
+  .stat-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 20px; }
+  @media (max-width: 1200px) { .stat-cards { grid-template-columns: repeat(2, 1fr); } }
+  .stat-card { background: #fff; border-radius: 8px; padding: 16px 20px; border: 1px solid #e4e7ed; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.03); display: flex; flex-direction: column; gap: 6px; }
+  .stat-card__title { font-size: 13px; color: #909399; }
+  .stat-card__value { font-size: 22px; font-weight: 700; color: #303133; }
+  .section-card { background: #fff; border-radius: 8px; border: 1px solid #e4e7ed; box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04); margin-bottom: 24px; overflow: hidden; }
+  .section-header { padding: 16px 20px; border-bottom: 1px solid #ebeef5; display: flex; justify-content: space-between; align-items: center; background: #fafbfc; }
+  .section-header h2 { margin: 0; font-size: 16px; font-weight: 600; color: #303133; }
+  .table-responsive { overflow-x: auto; }
+  .admin-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .admin-table th, .admin-table td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #ebeef5; vertical-align: middle; }
+  .admin-table th { background: #f5f7fa; color: #606266; font-weight: 600; white-space: nowrap; }
+  .admin-table tr:hover { background: #fafbfc; }
+  .tag { display: inline-flex; align-items: center; justify-content: center; height: 24px; padding: 0 8px; border-radius: 4px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+  .tag-ok { background: #f0f9eb; color: #67c23a; border: 1px solid #e1f3d8; }
+  .tag-warning { background: #fdf6ec; color: #e6a23c; border: 1px solid #faecd8; }
+  .tag-off { background: #fef0f0; color: #f56c6c; border: 1px solid #fde2e2; }
+  .tag-info { background: #f4f4f5; color: #909399; border: 1px solid #e9e9eb; }
+  .btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn-mini { padding: 4px 10px; font-size: 12px; height: 26px; border-radius: 4px; border: 1px solid #dcdfe6; background: #fff; color: #606266; cursor: pointer; }
+  .btn-mini.primary { background: #409eff; border-color: #409eff; color: #fff; }
+  .btn-mini.warn { background: #fdf6ec; border-color: #f5dab1; color: #e6a23c; }
+  .btn-mini.danger { background: #fef0f0; border-color: #fbc4c4; color: #f56c6c; }
+  .upload-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 16px 20px; }
+  .upload-row input[type="file"] { font-size: 13px; }
+  .hint { font-size: 12px; color: #909399; margin: 0; line-height: 1.6; }
+  .err-cell { max-width: 280px; word-break: break-all; color: #f56c6c; font-size: 12px; }
+</style>
+
+<div class="wb-container">
+  <div class="wb-head">
+    <div>
+      <h1>WorkBuddy 凭据池</h1>
+      <p>违规检测功能强绑定 WorkBuddy 网关 + <strong>{{ model_name }}</strong>；凭据加密落库，刷新由服务端加锁单飞执行，<strong>refresh_token 永不下发桌面端</strong>。</p>
+    </div>
+    <div class="btn-row">
+      <form method="post" action="/admin/workbuddy/clear-cooldown" style="display:inline;">
+        <button class="btn-mini warn" type="submit">恢复冷却/失效账号</button>
+      </form>
+    </div>
+  </div>
+
+  {% if msg %}
+  <div class="notice-banner success">{{ msg }}</div>
+  {% endif %}
+  {% if error %}
+  <div class="notice-banner error">{{ error }}</div>
+  {% endif %}
+
+  <div class="stat-cards">
+    <div class="stat-card"><span class="stat-card__title">总账号</span><span class="stat-card__value">{{ stats.total }}</span></div>
+    <div class="stat-card"><span class="stat-card__title">可用</span><span class="stat-card__value" style="color:#67c23a;">{{ stats.available }}</span></div>
+    <div class="stat-card"><span class="stat-card__title">冷却中</span><span class="stat-card__value" style="color:#e6a23c;">{{ stats.cooldown }}</span></div>
+    <div class="stat-card"><span class="stat-card__title">失效 / 禁用</span><span class="stat-card__value" style="color:#f56c6c;">{{ stats.expired + stats.inactive }}</span></div>
+  </div>
+
+  <div class="section-card">
+    <div class="section-header">
+      <h2>上传凭据 JSON</h2>
+      <span class="hint">仅支持明文 JSON</span>
+    </div>
+    <form method="post" action="/admin/workbuddy/upload" enctype="multipart/form-data">
+      <div class="upload-row">
+        <input type="file" name="file" accept=".json,application/json" required>
+        <label style="font-size:13px; color:#606266; display:flex; align-items:center; gap:6px;">
+          <input type="checkbox" name="force" value="1"> 强制覆盖已有 Token（忽略到期时间比较）
+        </label>
+        <button class="el-button el-button--primary" type="submit" style="padding:6px 18px;">上传导入</button>
+      </div>
+      <div class="upload-row" style="padding-top:0;">
+        <p class="hint">支持 WorkBuddy 5.1 明文（<code>workbuddy-desktop.info</code> / <code>workbuddy-desktop-ai.info</code> 嵌套或扁平）、<code>dsh-connect-workbuddy</code> vault 单账号文件，以及多账号导出数组（<code>[...]</code> / <code>{"accounts":[...]}</code> / <code>{"data":[...]}</code> / <code>{"records":[...]}</code>）。检测到 WorkBuddy 5.6+ 的 <code>$wbEncrypted</code> 加密凭据会拒绝导入并给出提示。</p>
+      </div>
+    </form>
+  </div>
+
+  <div class="section-card">
+    <div class="section-header">
+      <h2>账号池（脱敏）</h2>
+      <span class="hint">模型固定：{{ model_name }}</span>
+    </div>
+    <div class="table-responsive">
+      <table class="admin-table">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>昵称 / UID</th>
+            <th>区域 / 域</th>
+            <th>Access 到期</th>
+            <th>Refresh 到期</th>
+            <th>状态</th>
+            <th>最近错误</th>
+            <th>最近使用</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in rows %}
+          <tr>
+            <td>{{ r.id }}</td>
+            <td>
+              <div style="font-weight:600;">{{ r.nickname }}</div>
+              <div style="font-family:monospace; font-size:12px; color:#909399;">{{ r.uid_masked }}</div>
+            </td>
+            <td>
+              <div>{{ r.region }}</div>
+              <div style="font-size:12px; color:#909399;">{{ r.domain }}</div>
+            </td>
+            <td>{{ r.expires_at_text }}</td>
+            <td>{{ r.refresh_expires_at_text }}</td>
+            <td>
+              {% if r.status == "active" %}<span class="tag tag-ok">可用</span>
+              {% elif r.status == "cooldown" %}<span class="tag tag-warning" title="至 {{ r.cooldown_until_text }}">冷却中</span>
+              {% elif r.status == "expired" %}<span class="tag tag-off">已失效</span>
+              {% else %}<span class="tag tag-info">已禁用</span>{% endif %}
+              {% if not r.is_active and r.status != "disabled" %}<span class="tag tag-info">停用</span>{% endif %}
+            </td>
+            <td class="err-cell">{{ r.last_error or "—" }}</td>
+            <td>{{ r.last_used_at_text }}</td>
+            <td>
+              <div class="btn-row">
+                <form method="post" action="/admin/workbuddy/{{ r.id }}/test" style="display:inline;">
+                  <button class="btn-mini primary" type="submit">测试</button>
+                </form>
+                <form method="post" action="/admin/workbuddy/{{ r.id }}/refresh" style="display:inline;">
+                  <button class="btn-mini" type="submit">刷新</button>
+                </form>
+                <form method="post" action="/admin/workbuddy/{{ r.id }}/toggle" style="display:inline;">
+                  <input type="hidden" name="action" value="{{ 'disable' if r.is_active else 'enable' }}">
+                  <button class="btn-mini warn" type="submit">{{ '禁用' if r.is_active else '启用' }}</button>
+                </form>
+                <form method="post" action="/admin/workbuddy/{{ r.id }}/delete" style="display:inline;" onsubmit="return confirm('确定删除该 WorkBuddy 账号凭据吗？');">
+                  <button class="btn-mini danger" type="submit">删除</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="9" style="text-align:center; color:#909399; padding:28px;">暂无 WorkBuddy 凭据，请先上传 JSON 文件。</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}

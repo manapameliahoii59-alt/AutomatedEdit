@@ -148,6 +148,38 @@ class Config(MyQConfig):
     # 机器信息上次上报日期（YYYY-MM-DD），每天最多上报一次
     machine_info_reported_date = ConfigItem("Update", "machine_info_reported_date", "")
 
+    # ---- 违规检测（WorkBuddy + deepseek-v4.1-flash 强绑定，异常直接不可用） ----
+    audit_l1_interval_sec = ConfigItem("ContentAudit", "audit_l1_interval_sec", 3.0)
+    # 自动推荐（竖2×3 / 横2×2）| 2x2 | 1x3 | 1x1
+    audit_l1_grid_mode = ConfigItem("ContentAudit", "audit_l1_grid_mode", "auto")
+    audit_l2_interval_sec = ConfigItem("ContentAudit", "audit_l2_interval_sec", 1.5)
+    audit_l3_window_interval_sec = ConfigItem(
+        "ContentAudit", "audit_l3_window_interval_sec", 0.5
+    )
+    audit_l3_base_interval_sec = ConfigItem(
+        "ContentAudit", "audit_l3_base_interval_sec", 1.0
+    )
+    audit_l3_window_sec = ConfigItem("ContentAudit", "audit_l3_window_sec", 6.0)
+    audit_confidence_threshold = ConfigItem(
+        "ContentAudit", "audit_confidence_threshold", 0.65
+    )
+    audit_max_concurrency = ConfigItem("ContentAudit", "audit_max_concurrency", 2)
+    # none | manual_review | auto
+    audit_mask_mode = ConfigItem(
+        "ContentAudit", "audit_mask_mode", "manual_review"
+    )
+    audit_mask_type = ConfigItem("ContentAudit", "audit_mask_type", "gaussian")
+    audit_mask_intensity = ConfigItem("ContentAudit", "audit_mask_intensity", 50)
+    audit_mask_bbox_expand_pct = ConfigItem(
+        "ContentAudit", "audit_mask_bbox_expand_pct", 12
+    )
+    audit_mask_time_pad_ms = ConfigItem("ContentAudit", "audit_mask_time_pad_ms", 350)
+    audit_mask_export_dir = ConfigItem("ContentAudit", "audit_mask_export_dir", "")
+    # hit_only | all_episodes
+    audit_mask_export_scope = ConfigItem(
+        "ContentAudit", "audit_mask_export_scope", "hit_only"
+    )
+
 
 # 客户端 config.json 未配置 base_url 时的默认服务端地址
 # 打包（正式）环境默认连正式服；源码开发环境默认连本地服务
@@ -174,4 +206,3 @@ if getattr(cfg.clip_render_engine, "value", None) in ("current", "v2"):
 # 若历史版本开启了 auto_import_clip，平滑迁移至 video_download_auto_batch_all
 if getattr(cfg.video_download_auto_import_clip, "value", False) and not getattr(cfg.video_download_auto_batch_all, "value", False):
     qconfig.set(cfg.video_download_auto_batch_all, True)
-

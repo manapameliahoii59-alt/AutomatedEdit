@@ -1,14 +1,13 @@
 import uuid
 from pathlib import Path
 
-import cv2
 from PySide6.QtCore import Signal
 
 from app.core.task_manager import task_manager
 from app.core.view_model import ViewModel
 from app.data.models.drama_project import DramaProject, DramaStatus
 from app.data.services.drama_folder_service import DramaFolderError, scan_drama_folder
-from app.ui.components.masked_video_preview import _apply_masks_to_frame
+from app.data.services.mask_export_service import export_episodes
 
 
 class BatchEditViewModel(ViewModel):
@@ -47,29 +46,15 @@ class BatchEditViewModel(ViewModel):
         episodes = data["episodes"]
 
         def _do_export():
-            for source_path, regions in episodes:
-                src = Path(source_path)
-                if not src.is_file():
-                    continue
-                cap = cv2.VideoCapture(str(src))
-                fps = cap.get(cv2.CAP_PROP_FPS)
-                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                out = Path(export_dir) / src.name
-                writer = cv2.VideoWriter(str(out), fourcc, fps, (w, h))
-                fi = 0
-                while True:
-                    ret, frame = cap.read()
-                    if not ret:
-                        break
-                    ms = int(fi / fps * 1000)
-                    _apply_masks_to_frame(frame, regions, ms, w, h)
-                    writer.write(frame)
-                    fi += 1
-                cap.release()
-                writer.release()
-            return True
+            result = export_episodes(
+                episodes,
+                export_dir,
+                export_scope="all_episodes",
+            )
+            if result.failed and not result.exported and not result.copied:
+                details = "；".join(f"{Path(p).name}: {msg}" for p, msg in result.failed[:3])
+                raise RuntimeError(f"打码导出失败：{details}")
+            return result
 
         self.loadingChanged.emit(True)
 

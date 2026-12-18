@@ -33,6 +33,7 @@ from app.models import (
     UserInviteRecord,
     UserMachine,
     UserSettings,
+    WorkBuddyCredential,
 )
 from app.auth import hash_password
 from app.services import client_version as client_version_service
@@ -285,6 +286,7 @@ def _nav(active: str) -> list[dict[str, str]]:
         ("usage", "/admin/usage", "使用记录"),
         ("jobs", "/admin/jobs", "策划任务"),
         ("channels", "/admin/channels", "模型渠道"),
+        ("workbuddy", "/admin/workbuddy", "WorkBuddy 凭据"),
         ("invites", "/admin/invites", "邀请管理"),
         ("settings", "/admin/settings", "用户配置"),
         ("errors", "/admin/errors", "错误反馈"),
@@ -783,7 +785,7 @@ def user_edit_save(
     tabs_submitted: Annotated[str | None, Form()] = None,
     tab_video_download: Annotated[str | None, Form()] = None,
     tab_clip_edit: Annotated[str | None, Form()] = None,
-    tab_batch_edit: Annotated[str | None, Form()] = None,
+    tab_content_audit: Annotated[str | None, Form()] = None,
     plan_llm_preset: Annotated[str | None, Form()] = None,
     plan_thinking_enabled: Annotated[str | None, Form()] = None,
     deepseek_keys: Annotated[str | None, Form()] = None,
@@ -826,14 +828,19 @@ def user_edit_save(
 
     # 导航栏 Tab 权限配置
     video_on = bool(download_enabled) or bool(tab_video_download)
-    if tabs_submitted or tab_video_download or tab_clip_edit or tab_batch_edit:
+    if (
+        tabs_submitted
+        or tab_video_download
+        or tab_clip_edit
+        or tab_content_audit
+    ):
         tabs = []
         if video_on:
             tabs.append("video_download")
         if tab_clip_edit:
             tabs.append("clip_edit")
-        if tab_batch_edit:
-            tabs.append("batch_edit")
+        if tab_content_audit:
+            tabs.append("content_audit")
         user.enabled_tabs = ",".join(tabs)
         user.download_enabled = video_on
     else:
@@ -841,7 +848,7 @@ def user_edit_save(
         current_tabs = [
             t.strip()
             for t in str(getattr(user, "enabled_tabs", "") or "").split(",")
-            if t.strip()
+            if t.strip() and t.strip() != "batch_edit"
         ]
         if not current_tabs:
             current_tabs = ["video_download", "clip_edit"]
@@ -849,6 +856,9 @@ def user_edit_save(
             current_tabs.append("video_download")
         elif not video_on and "video_download" in current_tabs:
             current_tabs.remove("video_download")
+        # 未提交 tab 表单（旧客户端/部分保存）时保留 content_audit 开关
+        if tab_content_audit and "content_audit" not in current_tabs:
+            current_tabs.append("content_audit")
         user.enabled_tabs = ",".join(current_tabs)
     db.commit()
 
@@ -2175,6 +2185,223 @@ def save_invite_settings(
 
 
 
+def _workbuddy_redirect(message: str = "", error: str = "") -> RedirectResponse:
+    from urllib.parse import quote
+
+    params = []
+    if message:
+        params.append(f"msg={quote(message)}")
+    if error:
+        params.append(f"error={quote(error)}")
+    suffix = ("?" + "&".join(params)) if params else ""
+    return RedirectResponse(f"/admin/workbuddy{suffix}", status_code=302)
+
+
+@router.get("/workbuddy", response_class=HTMLResponse)
+def workbuddy_page(
+    request: Request,
+    db: Db,
+    msg: str = "",
+    error: str = "",
+):
+    if not _is_logged_in(request):
+        return _login_redirect(request)
+    from app.services import workbuddy_pool
+
+    rows = [
+        workbuddy_pool.serialize_credential_for_admin(cred)
+        for cred in db.scalars(
+            select(WorkBuddyCredential).order_by(
+                WorkBuddyCredential.priority.asc(), WorkBuddyCredential.id.asc()
+            )
+        ).all()
+    ]
+    stats = workbuddy_pool.pool_stats(db)
+    status_labels = {
+        "active": "可用",
+        "cooldown": "冷却中",
+        "expired": "已失效",
+        "disabled": "已禁用",
+    }
+    for row in rows:
+        row["status_label"] = status_labels.get(row["status"], row["status"])
+        row["expires_at_text"] = _fmt_dt(row["expires_at"])
+        row["refresh_expires_at_text"] = _fmt_dt(row["refresh_expires_at"])
+        row["cooldown_until_text"] = _fmt_dt(row["cooldown_until"])
+        row["last_used_at_text"] = _fmt_dt(row["last_used_at"])
+        row["updated_at_text"] = _fmt_dt(row["updated_at"])
+    return templates.TemplateResponse(
+        request,
+        "admin/workbuddy_creds.html",
+        _ctx(
+            request,
+            active="workbuddy",
+            db=db,
+            rows=rows,
+            stats=stats,
+            model_name=workbuddy_pool.WORKBUDDY_MODEL,
+            msg=msg,
+            error=error,
+        ),
+    )
+
+
+@router.post("/workbuddy/upload")
+async def workbuddy_upload(
+    request: Request,
+    db: Db,
+    file: UploadFile | None = File(None),
+    force: Annotated[str | None, Form()] = None,
+):
+    if not _is_logged_in(request):
+        return _login_redirect(request)
+    from app.services import workbuddy_pool
+
+    if file is None or not file.filename:
+        return _workbuddy_redirect(error="请选择要上传的 WorkBuddy 凭据 JSON 文件")
+    try:
+        raw = await file.read()
+    except Exception as exc:  # noqa: BLE001
+        return _workbuddy_redirect(error=f"读取上传文件失败：{exc}")
+    if not raw:
+        return _workbuddy_redirect(error="上传文件为空")
+    if len(raw) > 5 * 1024 * 1024:
+        return _workbuddy_redirect(error="上传文件过大（最大 5MB）")
+    try:
+        document = json.loads(raw.decode("utf-8-sig"))
+    except Exception:
+        return _workbuddy_redirect(error="文件不是合法的 JSON 格式")
+
+    try:
+        result = workbuddy_pool.import_credentials(
+            db, document, force=(force or "").strip().lower() in ("1", "true", "on", "y")
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("导入 WorkBuddy 凭据失败: %s", exc)
+        return _workbuddy_redirect(error=f"导入失败：{exc}")
+
+    if result.get("encrypted_detected"):
+        return _workbuddy_redirect(
+            error=workbuddy_pool.WB_ENCRYPTED_MESSAGE,
+            message=f"新增 {result['added']} 个，更新 {result['updated']} 个，跳过 {result['skipped']} 个",
+        )
+    if result["added"] + result["updated"] == 0:
+        return _workbuddy_redirect(
+            error="未导入任何账号：" + "；".join(result["errors"][:3] or ["没有可导入的凭据"])
+        )
+    summary = (
+        f"导入完成：新增 {result['added']} 个，更新 {result['updated']} 个，"
+        f"跳过 {result['skipped']} 个"
+    )
+    if result["errors"]:
+        summary += "；" + "；".join(result["errors"][:2])
+    return _workbuddy_redirect(message=summary)
+
+
+@router.post("/workbuddy/{cred_id}/toggle")
+def workbuddy_toggle(
+    request: Request,
+    cred_id: int,
+    db: Db,
+    action: Annotated[str, Form()] = "enable",
+):
+    if not _is_logged_in(request):
+        return _login_redirect(request)
+    from app.services import workbuddy_pool
+
+    cred = db.get(WorkBuddyCredential, cred_id)
+    if cred is None:
+        return _workbuddy_redirect(error="凭据不存在")
+    active = (action or "enable").strip().lower() in ("enable", "on", "true", "1")
+    workbuddy_pool.admin_set_active(db, cred, active)
+    return _workbuddy_redirect(message="已启用该账号" if active else "已禁用该账号")
+
+
+@router.post("/workbuddy/{cred_id}/delete")
+def workbuddy_delete(
+    request: Request,
+    cred_id: int,
+    db: Db,
+):
+    if not _is_logged_in(request):
+        return _login_redirect(request)
+    from app.services import workbuddy_pool
+
+    cred = db.get(WorkBuddyCredential, cred_id)
+    if cred is not None:
+        workbuddy_pool.admin_delete(db, cred)
+    return _workbuddy_redirect(message="已删除该账号凭据")
+
+
+@router.post("/workbuddy/{cred_id}/refresh")
+def workbuddy_refresh(
+    request: Request,
+    cred_id: int,
+    db: Db,
+):
+    if not _is_logged_in(request):
+        return _login_redirect(request)
+    from app.services import workbuddy_pool
+
+    cred = db.get(WorkBuddyCredential, cred_id)
+    if cred is None:
+        return _workbuddy_redirect(error="凭据不存在")
+    try:
+        workbuddy_pool.admin_refresh(db, cred)
+    except workbuddy_pool.WorkBuddyPoolError as exc:
+        cred.last_error = str(exc)[:1000]
+        db.commit()
+        return _workbuddy_redirect(error=f"刷新失败：{exc}")
+    return _workbuddy_redirect(message="Token 刷新成功")
+
+
+@router.post("/workbuddy/{cred_id}/test")
+def workbuddy_test(
+    request: Request,
+    cred_id: int,
+    db: Db,
+):
+    if not _is_logged_in(request):
+        return _login_redirect(request)
+    from app.services import workbuddy_pool
+
+    cred = db.get(WorkBuddyCredential, cred_id)
+    if cred is None:
+        return _workbuddy_redirect(error="凭据不存在")
+    success, message, elapsed = workbuddy_pool.test_connection(db, cred)
+    if success:
+        return _workbuddy_redirect(message=f"连通性测试通过（{elapsed}ms）：{message}")
+    return _workbuddy_redirect(error=f"连通性测试失败：{message}")
+
+
+@router.post("/workbuddy/clear-cooldown")
+def workbuddy_clear_cooldown(
+    request: Request,
+    db: Db,
+):
+    if not _is_logged_in(request):
+        return _login_redirect(request)
+    from app.services import workbuddy_pool
+
+    rows = db.scalars(
+        select(WorkBuddyCredential).where(
+            WorkBuddyCredential.status.in_(
+                [workbuddy_pool.STATUS_COOLDOWN, workbuddy_pool.STATUS_EXPIRED]
+            )
+        )
+    ).all()
+    count = 0
+    for cred in rows:
+        if not cred.is_active:
+            continue
+        cred.status = workbuddy_pool.STATUS_ACTIVE
+        cred.cooldown_until = None
+        cred.last_error = ""
+        count += 1
+    db.commit()
+    return _workbuddy_redirect(message=f"已恢复 {count} 个账号到可用池")
+
+
 def setup_admin(app: Starlette):
     """挂载手写后台，并处理未登录跳转。"""
 
@@ -2197,4 +2424,3 @@ def setup_admin(app: Starlette):
             name="admin-static",
         )
     return router
-

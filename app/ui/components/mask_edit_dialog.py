@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, FluentStyleSheet, SubtitleLabel
@@ -30,8 +32,19 @@ class MaskEditDialog(FramelessDialog):
     _DIALOG_MIN_WIDTH = 1024
     _DIALOG_MIN_HEIGHT = 720
 
-    def __init__(self, project: DramaProject, parent=None):
+    def __init__(
+        self,
+        project: DramaProject,
+        parent=None,
+        *,
+        initial_regions: dict[str, list] | None = None,
+    ):
         self.project = project
+        self._initial_regions = {
+            str(path): list(regions)
+            for path, regions in (initial_regions or {}).items()
+            if regions
+        }
         super().__init__(parent=parent)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self._init_ui()
@@ -63,7 +76,7 @@ class MaskEditDialog(FramelessDialog):
 
         self.mask_widget = ThreeStageMaskWidget(self)
         layout.addWidget(self.mask_widget, 1)
-        self.mask_widget.load_episodes(video_files)
+        self.mask_widget.load_episodes(video_files, initial_regions=self._initial_regions)
 
         self.mask_widget.confirmed.connect(self._on_confirm)
         self.mask_widget.cancelled.connect(self.reject)
@@ -99,6 +112,9 @@ class MaskEditDialog(FramelessDialog):
         for path in self.mask_widget.editor.episode_list._paths:
             regions = self.mask_widget.editor._episode_states.get(path, [])
             episodes.append((path, list(regions)))
+        # 导出由接收方（BatchEditViewModel / ContentAuditViewModel）在后台调用
+        # app.data.services.mask_export_service.export_episodes（带音轨保留）完成，
+        # 避免在 UI 线程同步编码整部剧。
         self.finished_ok.emit({
             "project_id": self.project.id,
             "export_dir": export_path,
@@ -109,6 +125,6 @@ class MaskEditDialog(FramelessDialog):
     def showEvent(self, event):
         self.mask_widget.reset_stages()
         video_files = resolve_video_files(self.project)
-        self.mask_widget.load_episodes(video_files)
+        self.mask_widget.load_episodes(video_files, initial_regions=self._initial_regions)
         super().showEvent(event)
         self.mask_widget.editor.setFocus(Qt.FocusReason.OtherFocusReason)

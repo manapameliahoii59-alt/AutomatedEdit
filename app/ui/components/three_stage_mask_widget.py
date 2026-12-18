@@ -985,9 +985,17 @@ class MaskEditorWorkspace(QWidget):
         new_pos = max(0, min(duration, self.timeline.position_ms() + delta_ms))
         self._seek_to_ms(new_pos)
 
-    def load_episodes(self, video_paths: list[str]):
+    def load_episodes(
+        self,
+        video_paths: list[str],
+        initial_regions: dict[str, list[MaskRegion]] | None = None,
+    ):
         self._cancel_background_tracking()
         self._episode_states.clear()
+        if initial_regions:
+            for path, regions in initial_regions.items():
+                if path in video_paths and regions:
+                    self._episode_states[path] = list(regions)
         self._history.reset()
         self._episode_index = -1
         if video_paths:
@@ -1475,8 +1483,12 @@ class ThreeStageMaskWidget(QWidget):
     def intensity(self) -> int:
         return self.editor.intensity()
 
-    def load_episodes(self, video_paths: list[str]):
-        self.editor.load_episodes(video_paths)
+    def load_episodes(
+        self,
+        video_paths: list[str],
+        initial_regions: dict[str, list[MaskRegion]] | None = None,
+    ):
+        self.editor.load_episodes(video_paths, initial_regions=initial_regions)
 
     def _on_segment_changed(self, route_key: str):
         try:

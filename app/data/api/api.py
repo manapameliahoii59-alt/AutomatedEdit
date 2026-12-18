@@ -312,6 +312,29 @@ class RemoteApi:
         servers = data.get('iceServers')
         return list(servers) if isinstance(servers, list) else []
 
+    def lease_workbuddy_credential(self) -> dict:
+        """向服务端租借 WorkBuddy 检测账号（仅含短期 access_token，绝无 refresh_token）。"""
+        return self._request('GET', '/api/client/workbuddy/lease') or {}
+
+    def report_workbuddy_issue(
+        self,
+        credential_id: int,
+        reason: str,
+        upstream_code: str = '',
+        detail: str = '',
+    ) -> dict:
+        """上报 WorkBuddy 上游异常并获取下一个可用租约或 503。"""
+        return self._request(
+            'POST',
+            '/api/client/workbuddy/report_issue',
+            json={
+                'credential_id': int(credential_id),
+                'reason': reason,
+                'upstream_code': str(upstream_code or ''),
+                'detail': str(detail or '')[:2000],
+            },
+        ) or {}
+
 
 
 def _resolve_base_url() -> str:

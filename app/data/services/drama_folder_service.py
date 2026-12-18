@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,20 @@ class DramaFolderError(ValueError):
     """剧集目录扫描失败。"""
 
 
+def natural_sort_key(name: str) -> list[tuple[int, int | str]]:
+    """自然排序：1, 2, 3, 10, 11（避免 1, 10, 11, 2 的字典序分集错位）。"""
+    parts = re.split(r"(\d+)", str(name))
+    key: list[tuple[int, int | str]] = []
+    for part in parts:
+        if not part:
+            continue
+        if part.isdigit():
+            key.append((0, int(part)))
+        else:
+            key.append((1, part.lower()))
+    return key
+
+
 def scan_drama_folder(folder_path: str) -> DramaFolderScanResult:
     """扫描剧集文件夹，统计其中的视频文件。"""
     root = Path(folder_path).expanduser().resolve()
@@ -26,7 +41,7 @@ def scan_drama_folder(folder_path: str) -> DramaFolderScanResult:
 
     videos = sorted(
         (p for p in root.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS),
-        key=lambda p: p.name.lower(),
+        key=lambda p: (natural_sort_key(p.stem), p.suffix.lower(), p.name.lower()),
     )
     if not videos:
         raise DramaFolderError("该文件夹内未找到支持的视频文件（如 mp4、mkv 等）。")

@@ -25,6 +25,8 @@ from app.schemas import (
     UsageReport,
     UserSettingsOut,
     UserSettingsPatch,
+    WorkBuddyIssueReport,
+    WorkBuddyLeaseOut,
 )
 from app.services.client_version import build_client_version_out
 from app.services.daily_activity import record_daily_activity
@@ -230,6 +232,76 @@ def _extract_client_ip(request: Request) -> str:
     return ""
 
 
+# ---------------------------------------------------------------------------
+# 违规检测：WorkBuddy 凭据租约（强绑定 WorkBuddy，全池不可用直接 503，绝不回退）
+# ---------------------------------------------------------------------------
+
+
+def _require_content_audit_tab(user: User) -> None:
+    tabs = [
+        t.strip()
+        for t in str(getattr(user, "enabled_tabs", "") or "").split(",")
+        if t.strip()
+    ]
+    if "content_audit" not in tabs:
+        raise HTTPException(
+            status_code=403, detail="未开通「违规检测」功能权限，请联系管理员开通"
+        )
+
+
+def _lease_to_schema(lease: dict) -> WorkBuddyLeaseOut:
+    # 显式白名单字段：绝不包含 refresh_token
+    return WorkBuddyLeaseOut(
+        credential_id=int(lease["credential_id"]),
+        access_token=str(lease["access_token"]),
+        region=str(lease.get("region") or "cn"),
+        domain=str(lease.get("domain") or ""),
+        uid=str(lease.get("uid") or ""),
+        enterprise_id=str(lease.get("enterprise_id") or ""),
+        expires_at=lease.get("expires_at"),
+        model=str(lease.get("model") or "deepseek-v4.1-flash"),
+    )
+
+
+@router.get("/workbuddy/lease", response_model=WorkBuddyLeaseOut)
+def lease_workbuddy(
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """租借 WorkBuddy 检测账号（校验登录态 + content_audit Tab 权限）。"""
+    _require_content_audit_tab(user)
+    from app.services import workbuddy_pool
+
+    try:
+        lease = workbuddy_pool.lease_credential(db)
+    except workbuddy_pool.WorkBuddyPoolUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _lease_to_schema(lease)
+
+
+@router.post("/workbuddy/report_issue", response_model=WorkBuddyLeaseOut)
+def report_workbuddy_issue(
+    body: WorkBuddyIssueReport,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """接收桌面端上报的 WorkBuddy 上游异常；返回下一个可用租约或 503。"""
+    _require_content_audit_tab(user)
+    from app.services import workbuddy_pool
+
+    try:
+        lease = workbuddy_pool.report_issue(
+            db,
+            credential_id=body.credential_id,
+            reason=body.reason,
+            upstream_code=body.upstream_code,
+            detail=body.detail,
+        )
+    except workbuddy_pool.WorkBuddyPoolUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return _lease_to_schema(lease)
+
+
 @router.post("/machine", status_code=201)
 def report_machine_info(
     request: Request,
@@ -352,4 +424,3 @@ def bind_client_invite(
 ):
     """兑换绑定他人的邀请码，双方增加每日剪辑上限。"""
     return bind_invite_code(db, user, body.invite_code)
-

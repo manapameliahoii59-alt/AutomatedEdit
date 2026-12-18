@@ -1,4 +1,5 @@
 import pytest
+from pathlib import Path
 
 from app.data.services.drama_folder_service import (
     DramaFolderError,
@@ -29,6 +30,20 @@ class TestScanDramaFolder:
         missing = tmp_path / "missing"
         with pytest.raises(DramaFolderError, match="不是有效文件夹"):
             scan_drama_folder(str(missing))
+
+    def test_natural_episode_order(self, tmp_path):
+        """1, 2, 10, 11 应自然排序，不能按字典序变成 1, 10, 11, 2。"""
+        for name in ("1.mp4", "10.mp4", "2.mp4", "11.mp4"):
+            (tmp_path / name).write_bytes(b"")
+
+        result = scan_drama_folder(str(tmp_path))
+
+        assert [Path(p).name for p in result.video_files] == [
+            "1.mp4",
+            "2.mp4",
+            "10.mp4",
+            "11.mp4",
+        ]
 
 
 class TestListDramaFoldersUnder:

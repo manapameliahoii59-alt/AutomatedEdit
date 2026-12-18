@@ -769,6 +769,26 @@ class MachineInfoReport(BaseModel):
     client_version: str = Field(default="", max_length=32)
 
 
+class WorkBuddyLeaseOut(BaseModel):
+    """桌面端租约：仅下发短期 access_token 与网关元数据，绝不含 refresh_token。"""
+
+    credential_id: int
+    access_token: str
+    region: str = "cn"
+    domain: str = ""
+    uid: str = ""
+    enterprise_id: str = ""
+    expires_at: datetime | None = None
+    model: str = "deepseek-v4.1-flash"
+
+
+class WorkBuddyIssueReport(BaseModel):
+    credential_id: int
+    reason: str = Field(min_length=1, max_length=64)
+    upstream_code: str = Field(default="", max_length=64)
+    detail: str = Field(default="", max_length=2000)
+
+
 class InviteInfoOut(BaseModel):
     invite_code: str
     has_used_invite: bool
@@ -800,4 +820,3 @@ class InviteBindResponse(BaseModel):
     new_clip_limit: int
     inviter_username: str
     message: str
-

@@ -279,3 +279,36 @@ class AdminTableConfig(Base):
         DateTime, server_default=func.now(), onupdate=func.now()
     )
 
+
+class WorkBuddyCredential(Base):
+    """WorkBuddy 账号凭据池（仅管理员后台维护，Token 加密落库）。
+
+    违规检测功能强绑定 WorkBuddy 网关 + deepseek-v4.1-flash；
+    refresh_token_enc 只在服务端使用，任何客户端接口都不得下发。
+    """
+
+    __tablename__ = "workbuddy_credentials"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    region: Mapped[str] = mapped_column(String(16), default="cn")
+    domain: Mapped[str] = mapped_column(String(255), default="")
+    uid: Mapped[str] = mapped_column(String(128), default="")
+    uin: Mapped[str] = mapped_column(String(128), default="")
+    enterprise_id: Mapped[str] = mapped_column(String(128), default="")
+    nickname: Mapped[str] = mapped_column(String(255), default="")
+    access_token_enc: Mapped[str] = mapped_column(Text, default="")
+    refresh_token_enc: Mapped[str] = mapped_column(Text, default="")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    refresh_expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    priority: Mapped[int] = mapped_column(Integer, default=100)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # active | cooldown | expired | disabled
+    status: Mapped[str] = mapped_column(String(16), default="active", index=True)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
